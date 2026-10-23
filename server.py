@@ -3,7 +3,6 @@
 Minik-Ajan v2.0 Web Control Center
 Zero-dependency multi-threaded HTTP + SSE server (runs on any Python 3 without FastAPI/Starlette conflicts).
 """
-import cgi
 import json
 import os
 import pathlib
@@ -510,6 +509,10 @@ class AgentControlHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/upload_kb":
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                import cgi
             form = cgi.FieldStorage(
                 fp=self.rfile,
                 headers=self.headers,
