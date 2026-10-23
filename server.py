@@ -48,6 +48,17 @@ async def index():
             .agent-item { cursor: pointer; padding: 6px; border-bottom: 1px solid #333; color: #aaa; }
             .agent-item:hover, .active-agent { background: #333; color: #0f0; }
             #perm-banner { display: none; background: #332200; border: 2px solid #ffcc00; color: #ffcc00; padding: 10px; margin-bottom: 10px; border-radius: 4px; }
+            .log-entry { margin: 6px 0; padding: 6px 10px; border-left: 3px solid #444; background: #161616; border-radius: 3px; white-space: pre-wrap; word-break: break-word; }
+            .log-SYSTEM { border-left-color: #00e5ff; color: #80f0ff; background: #0c1d22; }
+            .log-USAGE { border-left-color: #ffb300; color: #ffd54f; background: #1f1909; font-size: 11px; }
+            .log-THOUGHT { border-left-color: #d980fa; color: #f3c6ff; background: #1e1124; }
+            .log-TOOL_CALL { border-left-color: #00e676; color: #69f0ae; background: #0b2214; }
+            .log-AUDIT { border-left-color: #69f0ae; color: #b9f6ca; background: #0d2618; }
+            .log-ERROR, .log-AUDIT_FAIL { border-left-color: #ff5252; color: #ff8a80; background: #260e0e; }
+            details.log-OBSERVATION { margin: 6px 0; border-left: 3px solid #4fc3f7; background: #0e1924; color: #b3e5fc; border-radius: 3px; padding: 4px 10px; }
+            details.log-OBSERVATION summary { cursor: pointer; font-weight: bold; color: #4fc3f7; outline: none; user-select: none; padding: 2px 0; }
+            details.log-OBSERVATION summary:hover { color: #81d4fa; }
+            details.log-OBSERVATION .obs-body { margin-top: 6px; padding-top: 6px; border-top: 1px dashed #234; white-space: pre-wrap; word-break: break-word; color: #d0f0ff; }
         </style>
     </head>
     <body>
@@ -183,10 +194,58 @@ async def index():
                 if(logStream) logStream.close();
                 if(progStream) progStream.close();
 
-                logDiv.innerHTML = `\n[SYSTEM] Connected to sandbox logs for ${agentId}...\n`;
+                logDiv.innerHTML = `<div class="log-entry log-SYSTEM">[SYSTEM] Connected to sandbox logs for ${agentId}...</div>`;
+                let currentBlock = null;
+                let currentBodyNode = null;
+
+                function stripAnsi(str) {
+                    return str.replace(/\x1b\[[0-9;]*m/g, '');
+                }
+
                 logStream = new EventSource(`/logs?agent=${agentId}`);
                 logStream.onmessage = e => {
-                    logDiv.innerText += e.data + "\n";
+                    const line = stripAnsi(e.data);
+                    if (!line.trim()) return;
+
+                    const headerMatch = line.match(/^\[([A-Z_\- ]+)\]\((.*?)\):\s*(.*)$/);
+                    if (headerMatch) {
+                        const rawLabel = headerMatch[1].trim();
+                        const normLabel = rawLabel.replace(/\s+/g, '_');
+                        const ts = headerMatch[2];
+                        const firstLine = headerMatch[3];
+
+                        if (normLabel === 'OBSERVATION') {
+                            const details = document.createElement('details');
+                            details.className = 'log-OBSERVATION';
+                            const summary = document.createElement('summary');
+                            const preview = firstLine.length > 85 ? firstLine.slice(0, 85) + '...' : firstLine;
+                            summary.textContent = `👁️ [OBSERVATION] (${ts}) — ${preview || 'click to expand/fold'}`;
+                            const body = document.createElement('div');
+                            body.className = 'obs-body';
+                            body.textContent = firstLine;
+                            details.appendChild(summary);
+                            details.appendChild(body);
+                            logDiv.appendChild(details);
+                            currentBlock = details;
+                            currentBodyNode = body;
+                        } else {
+                            const div = document.createElement('div');
+                            div.className = `log-entry log-${normLabel}`;
+                            div.textContent = `[${rawLabel}](${ts}): ${firstLine}`;
+                            logDiv.appendChild(div);
+                            currentBlock = div;
+                            currentBodyNode = div;
+                        }
+                    } else if (currentBodyNode) {
+                        currentBodyNode.textContent += "\n" + line;
+                    } else {
+                        const div = document.createElement('div');
+                        div.className = 'log-entry';
+                        div.textContent = line;
+                        logDiv.appendChild(div);
+                        currentBlock = div;
+                        currentBodyNode = div;
+                    }
                     logDiv.parentElement.scrollTop = logDiv.parentElement.scrollHeight;
                 };
 
