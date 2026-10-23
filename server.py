@@ -1,37 +1,25 @@
 # fmt: off
-import asyncio
+"""
+Minik-Ajan v2.0 Web Control Center
+Zero-dependency multi-threaded HTTP + SSE server (runs on any Python 3 without FastAPI/Starlette conflicts).
+"""
+import cgi
 import json
 import os
 import pathlib
 import shutil
 import signal
 import sys
+import time
+import urllib.parse
 import uuid
-from typing import List
-import uvicorn
-from fastapi import FastAPI, Request, UploadFile, File
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, FileResponse
-
-app = FastAPI(title="Minik-Ajan v2.0 Control Center")
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_PATH = pathlib.Path(__file__).resolve().parent
 ORCHESTRATOR_PY = BASE_PATH / "orchestrator.py"
 AGENT_FOLDERS = "AGENT_RUNS"
 
-
-def is_pid_running(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-@app.get("/")
-async def index():
-    return HTMLResponse(
-        """
-    <!DOCTYPE html>
+INDEX_HTML = """<!DOCTYPE html>
     <html>
     <head>
         <meta charset="utf-8">
@@ -301,162 +289,241 @@ async def index():
             };
         </script>
     </body>
-    </html>
-    """
-    )
+    </html>"""
 
 
-@app.post("/upload_kb")
-async def upload_kb(files: List[UploadFile] = File(...)):
-    kb_id = str(uuid.uuid4())
-    kb_dir = BASE_PATH / "kb_uploads" / kb_id
-    kb_dir.mkdir(parents=True, exist_ok=True)
-    for file in files:
-        file_path = kb_dir / file.filename
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    return {"kb_path": str(kb_dir)}
+def is_pid_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
-@app.get("/agents")
-async def list_agents():
-    runs_dir = BASE_PATH / AGENT_FOLDERS
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    agents = []
-    for d in sorted(runs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if d.is_dir() and d.name.startswith("agent_"):
-            pid_file = d / "agent.pid"
-            running = False
-            if pid_file.exists():
-                try:
-                    running = is_pid_running(int(pid_file.read_text().strip()))
-                except Exception:
+class AgentControlHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        # Keep console clean from polling noise
+        pass
+
+    def _send_json(self, data: dict, status: int = 200):
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        route = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        agent = qs.get("agent", [""])[0]
+
+        if route == "/":
+            raw = INDEX_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if route == "/agents":
+            runs_dir = BASE_PATH / AGENT_FOLDERS
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            agents = []
+            for d in sorted(runs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if d.is_dir() and d.name.startswith("agent_"):
+                    pid_file = d / "agent.pid"
                     running = False
-            agents.append({"name": d.name, "running": running})
-    return JSONResponse({"agents": agents})
+                    if pid_file.exists():
+                        try:
+                            running = is_pid_running(int(pid_file.read_text().strip()))
+                        except Exception:
+                            running = False
+                    agents.append({"name": d.name, "running": running})
+            self._send_json({"agents": agents})
+            return
 
-
-@app.post("/launch")
-async def launch_agent_endpoint(request: Request):
-    data = await request.json()
-    task = data.get("task", "").strip()
-    kb = data.get("kb", "").strip() or None
-    if not task:
-        return JSONResponse({"error": "Empty task"}, status_code=400)
-
-    from orchestrator import setup_and_launch
-    agent_name, host_path, proc, lang = setup_and_launch(task_text=task, kb_folder=kb, once=True)
-    return JSONResponse({"agent": agent_name, "pid": proc.pid, "lang": lang})
-
-
-@app.get("/permission")
-async def check_permission(agent: str):
-    req_file = BASE_PATH / AGENT_FOLDERS / agent / "PERMISSION_REQUEST.json"
-    if req_file.exists():
-        try:
-            return JSONResponse({"pending": True, "request": json.loads(req_file.read_text(encoding="utf-8"))})
-        except Exception:
-            pass
-    return JSONResponse({"pending": False})
-
-
-@app.post("/permission_respond")
-async def respond_permission(request: Request):
-    data = await request.json()
-    agent = data.get("agent", "")
-    approved = bool(data.get("approved", False))
-    sudo_password = data.get("sudo_password", "")
-    resp_file = BASE_PATH / AGENT_FOLDERS / agent / "PERMISSION_RESPONSE.json"
-    resp_file.write_text(json.dumps({"approved": approved, "sudo_password": sudo_password}), encoding="utf-8")
-    return JSONResponse({"status": "ok"})
-
-
-@app.get("/progress")
-async def progress(agent: str):
-    path = BASE_PATH / AGENT_FOLDERS / agent / "TASK_PROGRESS.md"
-
-    async def watch():
-        last = ""
-        while True:
-            if path.exists():
+        if route == "/permission":
+            req_file = BASE_PATH / AGENT_FOLDERS / agent / "PERMISSION_REQUEST.json"
+            if agent and req_file.exists():
                 try:
-                    content = path.read_text(encoding="utf-8", errors="replace")
-                    if content != last:
-                        last = content
-                        yield f"data: {json.dumps(content)}\n\n"
+                    self._send_json({"pending": True, "request": json.loads(req_file.read_text(encoding="utf-8"))})
+                    return
                 except Exception:
                     pass
-            await asyncio.sleep(1)
+            self._send_json({"pending": False})
+            return
 
-    return StreamingResponse(watch(), media_type="text/event-stream")
+        if route == "/kill":
+            if agent:
+                agent_dir = BASE_PATH / AGENT_FOLDERS / agent
+                if agent_dir.exists():
+                    (agent_dir / "INCOMING_MESSAGE.md").write_text("//_SIGKILL", encoding="utf-8")
+                    pid_file = agent_dir / "agent.pid"
+                    if pid_file.exists():
+                        try:
+                            pid = int(pid_file.read_text().strip())
+                            os.killpg(os.getpgid(pid), signal.SIGTERM)
+                        except Exception:
+                            pass
+            self._send_json({"status": "killed"})
+            return
 
+        if route == "/logs/download":
+            agent_dir = BASE_PATH / AGENT_FOLDERS / agent
+            candidates = list(agent_dir.glob("session_log*.txt")) if agent_dir.exists() else []
+            if not candidates:
+                self._send_json({"error": "File not found"}, 404)
+                return
+            data = candidates[0].read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{agent}_session_log.txt"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
 
-@app.get("/logs")
-async def stream_sandbox_logs(agent: str):
-    path = BASE_PATH / AGENT_FOLDERS / agent / "session_log.txt"
+        if route == "/logs/download_payload":
+            agent_dir = BASE_PATH / AGENT_FOLDERS / agent
+            candidates = list(agent_dir.glob("PAYLOAD*.zip")) if agent_dir.exists() else []
+            if not candidates:
+                self._send_json({"error": "File not found"}, 404)
+                return
+            data = candidates[0].read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{agent}_PAYLOAD.zip"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
 
-    async def watch():
-        last_pos = 0
-        while True:
-            if path.exists():
-                try:
-                    with open(path, "r", encoding="utf-8", errors="replace") as f:
-                        f.seek(last_pos)
-                        lines = f.readlines()
-                        last_pos = f.tell()
-                    for line in lines:
-                        yield f"data: {line.rstrip()}\n\n"
-                except Exception:
-                    pass
-            await asyncio.sleep(0.5)
+        if route == "/logs":
+            path = BASE_PATH / AGENT_FOLDERS / agent / "session_log.txt"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            last_pos = 0
+            try:
+                while True:
+                    if path.exists():
+                        with open(path, "r", encoding="utf-8", errors="replace") as f:
+                            f.seek(last_pos)
+                            lines = f.readlines()
+                            last_pos = f.tell()
+                        for line in lines:
+                            msg = f"data: {line.rstrip()}\n\n".encode("utf-8")
+                            self.wfile.write(msg)
+                        if lines:
+                            self.wfile.flush()
+                    time.sleep(0.4)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
-    return StreamingResponse(watch(), media_type="text/event-stream")
+        if route == "/progress":
+            path = BASE_PATH / AGENT_FOLDERS / agent / "TASK_PROGRESS.md"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            last = ""
+            try:
+                while True:
+                    if path.exists():
+                        content = path.read_text(encoding="utf-8", errors="replace")
+                        if content != last:
+                            last = content
+                            msg = f"data: {json.dumps(content)}\n\n".encode("utf-8")
+                            self.wfile.write(msg)
+                            self.wfile.flush()
+                    time.sleep(1.0)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
+        self._send_json({"error": "Not found"}, 404)
 
-@app.get("/kill")
-async def kill_agent(agent: str):
-    agent_dir = BASE_PATH / AGENT_FOLDERS / agent
-    (agent_dir / "INCOMING_MESSAGE.md").write_text("//_SIGKILL", encoding="utf-8")
-    pid_file = agent_dir / "agent.pid"
-    if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text().strip())
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except Exception:
-            pass
-    return JSONResponse({"status": "killed"})
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        route = parsed.path
 
+        if route == "/launch":
+            data = self._read_json_body()
+            task = data.get("task", "").strip()
+            kb = data.get("kb", "").strip() or None
+            if not task:
+                self._send_json({"error": "Empty task"}, 400)
+                return
+            from orchestrator import setup_and_launch
+            agent_name, host_path, proc, lang = setup_and_launch(task_text=task, kb_folder=kb, once=True)
+            self._send_json({"agent": agent_name, "pid": proc.pid, "lang": lang})
+            return
 
-@app.get("/logs/download")
-async def download_logs(agent: str):
-    agent_dir = BASE_PATH / AGENT_FOLDERS / agent
-    candidates = list(agent_dir.glob("session_log*.txt"))
-    if not candidates:
-        return JSONResponse({"error": "File not found"}, status_code=404)
-    return FileResponse(candidates[0], media_type="text/plain", filename=f"{agent}_session_log.txt")
+        if route == "/permission_respond":
+            data = self._read_json_body()
+            agent = data.get("agent", "")
+            approved = bool(data.get("approved", False))
+            sudo_password = data.get("sudo_password", "")
+            if agent:
+                resp_file = BASE_PATH / AGENT_FOLDERS / agent / "PERMISSION_RESPONSE.json"
+                resp_file.write_text(json.dumps({"approved": approved, "sudo_password": sudo_password}), encoding="utf-8")
+            self._send_json({"status": "ok"})
+            return
 
+        if route == "/message":
+            data = self._read_json_body()
+            agent, text = data.get("agent"), data.get("text")
+            if agent and text:
+                target_file = BASE_PATH / AGENT_FOLDERS / agent / "INCOMING_MESSAGE.md"
+                with open(target_file, "a", encoding="utf-8") as f:
+                    f.write(f"\n{text}\n")
+            self._send_json({"status": "ok"})
+            return
 
-@app.get("/logs/download_payload")
-async def download_payload(agent: str):
-    agent_dir = BASE_PATH / AGENT_FOLDERS / agent
-    candidates = list(agent_dir.glob("PAYLOAD*.zip"))
-    if not candidates:
-        return JSONResponse({"error": "File not found"}, status_code=404)
-    return FileResponse(candidates[0], media_type="application/zip", filename=f"{agent}_PAYLOAD.zip")
+        if route == "/upload_kb":
+            form = cgi.FieldStorage(
+                fp=self.rfile,
+                headers=self.headers,
+                environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": self.headers.get("Content-Type", "")},
+            )
+            kb_id = str(uuid.uuid4())
+            kb_dir = BASE_PATH / "kb_uploads" / kb_id
+            kb_dir.mkdir(parents=True, exist_ok=True)
+            files_field = form["files"] if "files" in form else []
+            if not isinstance(files_field, list):
+                files_field = [files_field]
+            for item in files_field:
+                if getattr(item, "filename", None):
+                    file_path = kb_dir / item.filename
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(file_path, "wb") as out_f:
+                        shutil.copyfileobj(item.file, out_f)
+            self._send_json({"kb_path": str(kb_dir)})
+            return
 
-
-@app.post("/message")
-async def write_message(request: Request):
-    data = await request.json()
-    agent, text = data.get("agent"), data.get("text")
-    if agent and text:
-        target_file = BASE_PATH / AGENT_FOLDERS / agent / "INCOMING_MESSAGE.md"
-        with open(target_file, "a", encoding="utf-8") as f:
-            f.write(f"\n{text}\n")
-    return JSONResponse({"status": "ok"})
+        self._send_json({"error": "Not found"}, 404)
 
 
 if __name__ == "__main__":
-    print(f"Minik-Ajan v2.0 Control Center Ready at http://127.0.0.1:5000 (Base: {BASE_PATH})")
-    uvicorn.run(app, host="0.0.0.0", port=5000)
+    port = int(os.getenv("PORT", "5000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), AgentControlHandler)
+    print(f"Minik-Ajan v2.0 Control Center Ready at http://127.0.0.1:{port} (Base: {BASE_PATH})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Control Center...")
+        server.server_close()
