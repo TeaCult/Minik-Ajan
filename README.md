@@ -1,8 +1,14 @@
 # Minik-Ajan v2.0 (English & Türkçe)
 
-**Minik-Ajan** is a lightweight, frugal, human-hackable local AI agent written in plain Python. In **v2.0**, it runs natively inside an isolated local directory sandbox (no Docker daemon, no LangChain, no LangGraph required), features a zero-dependency Web Control Center with color-coded logs and foldable `[OBSERVATION]` blocks, automatically switches between **English** and **Turkish** based on your prompt, and enforces user permission gates for binary execution, outside-sandbox access, `sudo` commands, and verified web skill (`SKILL.md`) downloads.
+### 💡 Core Philosophy & Value Proposition / Temel Fikir ve Katma Değer
 
-**Minik-Ajan**, ağır kütüphaneler (LangChain, LangGraph) veya Docker gerektirmeden doğrudan yerel bir klasör (sandbox) içinde çalışan, tutumlu, kendi kendini denetleyen (Self-Audit) ve Türkçe/İngilizce dilini otomatik algılayan küçük ve yetenekli bir yapay zeka ajanıdır. Bakkaldan sakız alır gibi kuruşlarla (`deepseek/deepseek-v4.1-flash` vb. modellerle) çalışır, anlaşılması ve özelleştirilmesi son derece kolaydır.
+**Why Minik-Ajan Exists (EN):** The core idea behind **Minik-Ajan** is to provide a fast, transparent, zero-boilerplate laboratory for **testing agentic hypotheses and custom memory structures** (`TASK_MEMORY.md`, `GLOBAL_MEMORY.md`, context compression, episodic-to-abstract memory synthesis, and self-auditing loops). Heavy frameworks (like LangChain or LangGraph) bury the prompt loop and memory state beneath layers of opaque abstractions; **Minik-Ajan** keeps the entire ReAct loop, planner, auditor, and memory pipeline exposed in clean, human-readable Python so researchers and engineers can wire in a new memory architecture or reasoning hypothesis in minutes and test it for pennies.
+
+**Neden Minik-Ajan? (TR):** **Minik-Ajan**'ın arkasındaki temel fikir ve asıl katma değer; **yeni ajan hipotezlerini ve bellek (memory) yapılarını** (`TASK_MEMORY.md`, `GLOBAL_MEMORY.md`, bağlam özetleme, epizodik/soyut bellek sentezi ve öz-denetim döngüleri) hızla denemek için şeffaf, yalın bir deney ortamı sunmaktır. Ağır kütüphanelerin (LangChain, LangGraph vb.) karmaşık soyutlamaları arasında kaybolmadan, tüm ReAct döngüsünü ve bellek akışını doğrudan sade Python kodu üzerinde görerek birkaç dakika içinde kendi bellek mimarinizi veya ajan hipotezinizi kurgulayıp kuruşlarla (`deepseek/deepseek-v4.1-flash` vb.) test edebilirsiniz.
+
+---
+
+**Minik-Ajan v2.0** runs natively inside an isolated local directory sandbox (no Docker daemon required), includes a zero-dependency Web Control Center with color-coded logs and foldable `[OBSERVATION]` blocks, automatically switches between **English** and **Turkish** based on your prompt, and enforces user permission gates for binary execution, outside-sandbox access, `sudo` commands, and verified web skill (`SKILL.md`) downloads.
 
 ---
 
