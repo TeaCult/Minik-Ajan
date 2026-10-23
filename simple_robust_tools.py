@@ -7,7 +7,7 @@ except ImportError:
 
 def load_dotenv_simple():
     """Lightweight .env loader so python-dotenv is not required."""
-    for candidate in [Path.cwd() / ".env", Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / ".env"]:
+    for candidate in [Path.cwd() / "config.env", Path.cwd() / ".env", Path(__file__).resolve().parent / "config.env", Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / "config.env", Path(__file__).resolve().parent.parent / ".env"]:
         if candidate.exists():
             for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = line.strip()

@@ -16,14 +16,15 @@ AGENT_FOLDERS = "AGENT_RUNS"
 
 def load_dotenv_simple():
     """Load .env from project root without requiring python-dotenv."""
-    env_path = Path(__file__).resolve().parent / ".env"
-    if env_path.exists():
-        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    for env_name in ("config.env", ".env"):
+        env_path = Path(__file__).resolve().parent / env_name
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 load_dotenv_simple()
@@ -141,7 +142,18 @@ def tail_and_watch_permissions(host_path: Path, proc: subprocess.Popen, stop_eve
                     f.seek(last_pos)
                     chunk = f.read()
                     if chunk:
-                        sys.stdout.write(chunk)
+                        colored = chunk
+                        for lbl, col in [
+                            ("[SYSTEM]", "\033[96m[SYSTEM]"),
+                            ("[USAGE]", "\033[33m[USAGE]"),
+                            ("[THOUGHT]", "\033[95m[THOUGHT]"),
+                            ("[TOOL_CALL]", "\033[92m[TOOL_CALL]"),
+                            ("[OBSERVATION]", "\033[94m[OBSERVATION]"),
+                            ("[AUDIT]", "\033[92m[AUDIT]"),
+                            ("[ERROR]", "\033[91m[ERROR]"),
+                        ]:
+                            colored = colored.replace(lbl, col)
+                        sys.stdout.write(colored + "\033[0m")
                         sys.stdout.flush()
                         last_pos = f.tell()
             except Exception:

@@ -15,7 +15,7 @@ except ImportError:
 def load_dotenv_simple():
     """Lightweight .env loader so python-dotenv is not required."""
     from pathlib import Path
-    for candidate in [Path.cwd() / ".env", Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / ".env"]:
+    for candidate in [Path.cwd() / "config.env", Path.cwd() / ".env", Path(__file__).resolve().parent / "config.env", Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / "config.env", Path(__file__).resolve().parent.parent / ".env"]:
         if candidate.exists():
             for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = line.strip()
@@ -557,13 +557,31 @@ def log_raw_activity(label, content):
         f.write(str(content))
 
 
+# Distinct ANSI terminal colors for each agent event type
+COLORS = {
+    "SYSTEM": "\033[96m",       # Bright Cyan
+    "ERROR": "\033[91m",        # Bright Red
+    "WARNING": "\033[93m",      # Yellow
+    "USAGE": "\033[33m",        # Orange / Gold
+    "THOUGHT": "\033[95m",      # Bright Magenta / Purple
+    "TOOL_CALL": "\033[92m",    # Bright Green
+    "OBSERVATION": "\033[94m",  # Bright Blue
+    "AUDIT": "\033[92m",        # Bright Green
+    "AUDIT FAIL": "\033[91m",   # Bright Red
+}
+RESET = "\033[0m"
+
+
 def log_event(label, content):
     timestamp = time.ctime().split()[3:-1]
-    entry = f"\n[{label}]({timestamp}): {content}\n"
-    print(entry)
+    color = COLORS.get(label, RESET)
+    # Write clean structured entry to SESSION_FILE and colored entry to terminal
+    plain_entry = f"\n[{label}]({timestamp}): {content}\n"
+    color_entry = f"\n{color}[{label}]({timestamp}): {content}{RESET}\n"
+    print(color_entry)
     os.makedirs(WORK_DIR, exist_ok=True)
-    with open(SESSION_FILE, "a") as f:
-        f.write(entry)
+    with open(SESSION_FILE, "a", encoding="utf-8") as f:
+        f.write(plain_entry)
 
 
 def execute_tool_call(tool_name, args):

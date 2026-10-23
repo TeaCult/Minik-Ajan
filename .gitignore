@@ -1,5 +1,6 @@
 # Environment & Secrets
 .env
+config.env
 *.key
 
 # Agent runtime workspaces & logs
