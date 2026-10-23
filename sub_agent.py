@@ -404,8 +404,9 @@ def run_sub_agent(task, agent):
     add_TASK_MEMORY(task)
     #### PLANNING PHASE ##########
 
+    lang_hint = "\nNOT: Görev Türkçe olduğu için tüm düşüncelerini (thought) ve raporlarını TÜRKÇE yaz.\n" if any(c in set("çğıöşüÇĞİÖŞÜ") for c in task) else ""
     messages = [
-        {"role": "system", "content": PERSONALITY + SUB_AGENT_PROMPT},
+        {"role": "system", "content": PERSONALITY + SUB_AGENT_PROMPT + lang_hint},
         {"role": "user", "content": "Begin task:\n" + task},
     ]
 

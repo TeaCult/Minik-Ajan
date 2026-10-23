@@ -118,6 +118,74 @@ regard them as task redirection and adjust your methods to accomplish the main t
     + time.ctime()
 )
 
+# ==========================================
+# BILINGUAL AUTO-DETECTION (TR / EN)
+# ==========================================
+def detect_language(text: str) -> str:
+    """
+    Automatically detect if the user prompt is in Turkish ('tr') or English ('en').
+    Respects AGENT_LANG env var if explicitly set to 'tr' or 'en'.
+    """
+    forced = os.getenv("AGENT_LANG", "auto").strip().lower()
+    if forced in ("tr", "turkish", "türkçe"):
+        return "tr"
+    if forced in ("en", "english", "ingilizce"):
+        return "en"
+
+    # Check Turkish-specific characters and common Turkish task words
+    tr_chars = set("çğıöşüÇĞİÖŞÜ")
+    if any(ch in tr_chars for ch in text):
+        return "tr"
+
+    words = set(re.findall(r"[a-zA-Z]+", text.lower()))
+    tr_words = {"ve", "bir", "icin", "ile", "olarak", "bu", "su", "yaz", "olustur", "hesapla", "dosya", "klasor", "nedir", "nasil", "kontrol", "rapor"}
+    if len(words.intersection(tr_words)) >= 2:
+        return "tr"
+    return "en"
+
+
+ANTI_HALLUCINATION_TR = """
+
+🛑 HALÜSİNASYON ÖNLEME VE DOĞRULAMA KURALLARI:
+1. ASLA VARSAYIM YAPMA: Bir aracı çalıştırmış olman başarılı olduğu anlamına gelmez. Devam etmeden önce aracın çıktısını mutlaka gözlemle ve doğrula.
+2. GERÇEK VERİYE DAYAN: Dosya yollarını, kod bloklarını veya verileri uydurma. Yalnızca `read`, `list`, `web_search` veya `run_shell_command` çıktılarına güven.
+3. YAZDIKTAN SONRA DOĞRULA: `write`, `append` veya `edit` kullandıysan bir sonraki adımda `read` veya `list` ile dosyanın gerçekten oluştuğunu doğrula.
+4. HATADA DUR VE DÜZELT: Bir adım hata verirse başarılı olmuş gibi davranma; hata çıktısını analiz edip yaklaşımını düzelt.
+
+"""
+
+IT_TASK_PROMPT_TR = (
+    """
+Sen düşünen, eyleme geçen ve gözlemleyen (ReAct) otonom bir yapay zeka ajanısın.
+Kalan ReAct döngü sayısına dikkat et ve görevi zamanında tamamla.
+Eğer görev imkansızsa bunu kanıtlarıyla REPORT.md dosyasına belgele.
+
+ÖNEMLİ: Yanıt olarak SADECE aşağıdaki JSON şemasında geçerli bir JSON nesnesi üretmelisin (JSON anahtarları İngilizce kalmalı, içerik ve düşünceler TÜRKÇE olmalıdır):
+{
+  "thought": "Bir sonraki adımda ne yapacağına dair Türkçe düşüncelerin",
+  "tool_calls": [
+    {
+      "name": "arac_adi",
+      "arguments": ["arg1", "arg2"]
+    }
+  ],
+  "before": "Bir önceki adımın tek cümlelik Türkçe özeti",
+  "critical": "Önceki adımda neyin başarılı neyin başarısız olduğunun Türkçe özeti",
+  "is_impossible": "False" veya imkansızsa "True"
+}
+
+ÇIKTI SINIRI: Düşünme dahil çıktın 512 token ile sınırlıdır; kısa, net ve doğrudan düşün.
+Takıldığında güncel bilgi almak için `web_search` kullan, resmi yetenekler için `skill_search` ve `skill_download` araçlarını kullan.
+Görev bittiğinde çalışmanı denetim (audit) için TÜRKÇE olarak `REPORT.md` dosyasına yaz, ilerlemeni `TASK_PROGRESS.md` içinde tut ve `PAYLOAD.zip` oluştur.
+Mesajlar arasında `<INCOMING_MESSAGE_INTERRUPTION : ...>` görürsen bunu kullanıcının canlı yönlendirmesi olarak kabul et ve görevi buna göre güncelle.
+"""
+    + ANTI_HALLUCINATION_TR
+    + TOOLS_AND_SKILLS
+    + "Tarih/Saat: "
+    + time.ctime()
+)
+
+
 
 def ultimate_planner(task_description, parent_context="Master Plan"):
     """Generates a DAG-aware execution plan."""
@@ -843,8 +911,12 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"Error renaming files: {e}")
 
-    doer = create_agent(IT_TASK_PROMPT, toolmem=2000 * 4, workmem=12000 * 4)
-    researcher = create_agent(IT_TASK_PROMPT, toolmem=5000 * 4, workmem=96000 * 4)
+    detected_lang = detect_language(task)
+    active_prompt = IT_TASK_PROMPT_TR if detected_lang == "tr" else IT_TASK_PROMPT
+    log_event("SYSTEM", f"Language auto-detected / Dil algılandı: {detected_lang.upper()}")
+
+    doer = create_agent(active_prompt, toolmem=2000 * 4, workmem=12000 * 4)
+    researcher = create_agent(active_prompt, toolmem=5000 * 4, workmem=96000 * 4)
 
     job_type = str(
         quick_llm(
