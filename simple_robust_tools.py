@@ -308,67 +308,75 @@ class Tools:
                     headers = json.loads(headers) if isinstance(headers, str) else headers
                 except json.JSONDecodeError:
                     return f"Error: Malformed JSON headers"
-            r = requests.request(method, url, data=data, headers=headers, timeout=15)
+            r = requests.request(method, url, data=data, headers=headers, timeout=8)
             return r.text[:200_000]
         except Exception as e:
             return f"HTTP request failed: {e}"
 
     @staticmethod
     def web_search(query, num_results="5"):
-        """Search the web via DDGS with automatic fallback to DuckDuckGo HTML."""
+        """Fast web + news search (<1s) using DuckDuckGo Lite POST + Google News RSS fallback."""
         num = int(num_results)
+        results = []
+        headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"}
+
+        # 1. Fast DuckDuckGo Lite POST (~0.7s)
         try:
-            from duckduckgo_search import DDGS
-            with DDGS() as ddgs:
-                results = []
-                for r in ddgs.text(query, max_results=num):
-                    results.append(f"Title: {r['title']}\nSnippet: {r['body']}\nURL: {r['href']}\n---")
-                if results:
-                    return "\n".join(results)
+            from bs4 import BeautifulSoup
+            r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=6)
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.text, "html.parser")
+                links = soup.select("a.result-link")
+                snippets = soup.select("td.result-snippet")
+                for idx, a in enumerate(links[:num]):
+                    title = a.get_text(strip=True)
+                    href = a.get("href", "")
+                    snip = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
+                    results.append(f"Title: {title}\nSnippet: {snip}\nURL: {href}\n---")
         except Exception:
             pass
 
-        # Fallback: zero-dependency DuckDuckGo HTML scrape
-        try:
-            import urllib.parse, re
-            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
-            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            matches = re.findall(
-                r'<a[^>]*class="result__a"[^>]*>(.*?)</a>.*?<a[^>]*class="result__url"[^>]*>(.*?)</a>.*?<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
-                r.text[:60000],
-                re.DOTALL,
-            )
-            formatted = []
-            for title, href, snippet in matches[:num]:
-                clean_t = re.sub(r"<[^>]+>", "", title).strip()
-                clean_u = re.sub(r"<[^>]+>", "", href).strip()
-                clean_s = re.sub(r"<[^>]+>", "", snippet).strip()
-                formatted.append(f"Title: {clean_t}\nSnippet: {clean_s}\nURL: {clean_u}\n---")
-            return "\n".join(formatted) if formatted else "No results found"
-        except Exception as e:
-            return f"Search failed: {e}"
+        # 2. If query is about news/today/headlines or DDG returned few results, also query Google News RSS (~0.6s)
+        q_low = query.lower()
+        if len(results) < 3 or any(k in q_low for k in ("news", "headline", "today", "world", "haber", "gündem", "son dakika")):
+            try:
+                import urllib.parse, re
+                rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+                r2 = requests.get(rss_url, headers=headers, timeout=5)
+                items = re.findall(
+                    r"<item>.*?<title>(.*?)</title>.*?<link>(.*?)</link>.*?<pubDate>(.*?)</pubDate>.*?</item>",
+                    r2.text,
+                    re.DOTALL,
+                )
+                for title, link, pub in items[: max(3, num - len(results))]:
+                    results.append(f"Title: {title}\nPublished: {pub}\nURL: {link}\n---")
+            except Exception:
+                pass
+
+        return "\n".join(results[:num]) if results else "No results found"
 
     @staticmethod
     def web_fetch(url, output_format="text", max_chars="40000"):
-        """Fetch web content with multiple fallback methods.
-        output_format: "text", "html", or "markdown"
-        Fallback chain: httpx -> selenium -> requests
-        """
+        """Fast web/RSS fetch (6s timeout, no hanging Selenium ChromeDriver)."""
         if ".pdf" in url[-5:].lower():
             return "Error: You should not fetch .pdf urls via web_fetch tool."
 
         max_chars_int = int(max_chars)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
 
         def extract_text(html):
             try:
                 from bs4 import BeautifulSoup
-                soup = BeautifulSoup(html, 'html.parser')
+                soup = BeautifulSoup(html, "html.parser")
                 for script in soup(["script", "style"]):
                     script.decompose()
                 text = soup.get_text()
                 lines = (line.strip() for line in text.splitlines())
                 chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
-                return '\n'.join(chunk for chunk in chunks if chunk)[:max_chars_int]
+                return "\n".join(chunk for chunk in chunks if chunk)[:max_chars_int]
             except ImportError:
                 return html[:max_chars_int]
 
@@ -390,37 +398,21 @@ class Tools:
             else:
                 return extract_text(html)
 
-        # Fallback 1: httpx
+        # Fast attempt 1: httpx (6s timeout)
         try:
             import httpx
-            with httpx.Client(timeout=30.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
                 response = client.get(url)
                 response.raise_for_status()
                 return process_html(response.text, output_format)
         except Exception as e1:
-            # Fallback 2: selenium
+            # Fast attempt 2: requests (5s timeout)
             try:
-                from selenium import webdriver
-                from selenium.webdriver.chrome.options import Options
-                chrome_options = Options()
-                chrome_options.add_argument("--headless")
-                chrome_options.add_argument("--no-sandbox")
-                chrome_options.add_argument("--disable-dev-shm-usage")
-                chrome_options.add_argument("user-agent=Mozilla/5.0")
-                driver = webdriver.Chrome(options=chrome_options)
-                driver.get(url)
-                html = driver.page_source
-                driver.quit()
-                return process_html(html, output_format)
-            except Exception as e2:
-                # Fallback 3: requests
-                try:
-                    headers = {"User-Agent": "Mozilla/5.0"}
-                    response = requests.get(url, timeout=30, headers=headers)
-                    response.raise_for_status()
-                    return process_html(response.text, output_format)
-                except Exception as e3:
-                    return f"All fetch methods failed: httpx({e1}), selenium({e2}), requests({e3})"
+                response = requests.get(url, timeout=5.0, headers=headers)
+                response.raise_for_status()
+                return process_html(response.text, output_format)
+            except Exception:
+                return f"Fetch failed quickly (6s timeout) for {url}: {e1}"
 
     @staticmethod
     def web_fetch_txt2file(url: str, out_path: str = "web_page.txt", raw: bool = False) -> str:

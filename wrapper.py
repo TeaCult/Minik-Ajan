@@ -496,7 +496,7 @@ def llm_docker(messages, model=MODEL_NAME, vendor=None, base_url=None, extra_arg
                 f"{base_url}/chat/completions",
                 json=payload,
                 headers=headers,
-                timeout=180
+                timeout=45
             )
             resp.raise_for_status()
 
@@ -525,7 +525,7 @@ def llm_docker(messages, model=MODEL_NAME, vendor=None, base_url=None, extra_arg
             last_error = f"Timeout (attempt {attempt + 1}/{retries}) for {model}"
             log_event("WARNING", last_error)
             if attempt < retries - 1:
-                wait = 5 * (attempt + 1)
+                wait = 1.5
                 time.sleep(wait)
             continue
         except requests.exceptions.HTTPError as http_err:
@@ -573,7 +573,7 @@ RESET = "\033[0m"
 
 
 def log_event(label, content):
-    timestamp = time.ctime().split()[3:-1]
+    timestamp = time.strftime('%H:%M:%S')
     color = COLORS.get(label, RESET)
     # Write clean structured entry to SESSION_FILE and colored entry to terminal
     plain_entry = f"\n[{label}]({timestamp}): {content}\n"
@@ -590,10 +590,10 @@ def execute_tool_call(tool_name, args):
 
     try:
         cmd = ["python3", TOOL_SCRIPT, str(tool_name)] + [str(a) for a in args]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         return res.stdout if res.returncode == 0 else f"ERROR: {res.stderr}"
     except subprocess.TimeoutExpired:
-        return f"TIMEOUT: {tool_name} exceeded 120s limit"
+        return f"TIMEOUT: {tool_name} exceeded 20s limit"
     except Exception as e:
         return f"SYSTEM_ERROR: {str(e)}"
 
@@ -723,13 +723,15 @@ def run_ReAct_loop(task_description, agent):
             file.write(memory + "\n")
         TASK_MEMORY.append(f"{memory}:loop_uuid:{loop_uuid}")
 
-    #### PLANNING PHASE ##########
-    planning_requirement = str(
-        quick_llm(
-            f"If the task is quick response easy small and non complex return ___SIMPLE_TASK___ as your response, otherwise for long complex tasks return \
-            ___REQUIRES_PLANNING___\n\nTASK: {task_description}"
+    #### PLANNING PHASE (Fast-path by default; set ENABLE_DAG_PLANNER=1 for recursive DAG) ##########
+    if os.getenv("ENABLE_DAG_PLANNER", "0") == "1":
+        planning_requirement = str(
+            quick_llm(
+                f"If the task is quick response easy small and non complex return ___SIMPLE_TASK___ as your response, otherwise for long complex tasks return ___REQUIRES_PLANNING___\n\nTASK: {task_description}"
+            )
         )
-    )
+    else:
+        planning_requirement = "___SIMPLE_TASK___"
 
     if "___SIMPLE_TASK___" in planning_requirement:
         processed_task = task_description
@@ -846,7 +848,7 @@ def run_ReAct_loop(task_description, agent):
 
         combined_obs = "\n".join(observations)
         if combined_obs:
-            log_event("OBSERVATION", combined_obs[:500])
+            log_event("OBSERVATION", combined_obs[:4000])
             messages.append(
                 {
                     "role": "user",
@@ -939,12 +941,7 @@ if __name__ == "__main__":
     doer = create_agent(active_prompt, toolmem=2000 * 4, workmem=12000 * 4)
     researcher = create_agent(active_prompt, toolmem=5000 * 4, workmem=96000 * 4)
 
-    job_type = str(
-        quick_llm(
-            f"If the task is quick response small input output looks like System Admin - IT assistant job return ___DOER___ as response , \
-        if it is long job or a research job return ___RESEARCHER___ as response. TASK: {task}"
-        )
-    )
+    job_type = "___RESEARCHER___" if len(task) > 120 or any(w in task.lower() for w in ("research", "news", "search", "analyze", "araştır", "haber", "analiz")) else "___DOER___"
 
     print(job_type)
     agent = doer
