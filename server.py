@@ -19,7 +19,7 @@ BASE_PATH = pathlib.Path(__file__).resolve().parent
 ORCHESTRATOR_PY = BASE_PATH / "orchestrator.py"
 AGENT_FOLDERS = "AGENT_RUNS"
 
-INDEX_HTML = """<!DOCTYPE html>
+INDEX_HTML = r"""<!DOCTYPE html>
     <html>
     <head>
         <meta charset="utf-8">
@@ -79,6 +79,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
         <div id="input-pane">
             <input id="task" placeholder="[LAUNCH] Enter task in EN or TR + Enter" type="text">
+            <button onclick="launchTask()" id="btn-launch" style="border-color:#0f0; color:#0f0;">▶ Launch</button>
             <input id="msg" placeholder="[REDIRECT] Send live steering message to Agent" type="text" disabled>
             <input type="file" id="kb-picker" webkitdirectory directory multiple title="Select KB Folder" style="max-width:130px;" />
             <a id="download-logs" href="#" target="_blank" style="display:none; padding:5px; background:#333; color:white; text-decoration:none;">⬇ Log</a>
@@ -247,46 +248,60 @@ INDEX_HTML = """<!DOCTYPE html>
 
             msgInput.onkeydown = async (e) => {
                 if (e.key === 'Enter' && currentAgent) {
-                    const text = e.target.value;
+                    e.preventDefault();
+                    const text = e.target.value.trim();
+                    if (!text) return;
                     e.target.value = '';
                     await fetch('/message', {
                         method: 'POST',
                         body: JSON.stringify({ agent: currentAgent, text: text }),
                         headers: { 'Content-Type': 'application/json' }
                     });
-                    logDiv.innerText += `\n[YOU] -> [${currentAgent}]: ${text}\n`;
+                    const div = document.createElement('div');
+                    div.className = 'log-entry log-SYSTEM';
+                    div.textContent = `[YOU] -> [${currentAgent}]: ${text}`;
+                    logDiv.appendChild(div);
+                    logDiv.parentElement.scrollTop = logDiv.parentElement.scrollHeight;
                 }
             };
 
-            document.getElementById('task').onkeydown = async (e) => {
-                if (e.key === 'Enter') {
-                    const taskVal = e.target.value.trim();
-                    if (!taskVal) return;
-                    e.target.value = '';
+            window.launchTask = async function() {
+                const taskInput = document.getElementById('task');
+                const taskVal = taskInput.value.trim();
+                if (!taskVal) return;
+                taskInput.value = '';
 
-                    const kbFiles = document.getElementById('kb-picker').files;
-                    let kbPath = '';
-                    if (kbFiles.length > 0) {
-                        const formData = new FormData();
-                        for (let file of kbFiles) {
-                            formData.append('files', file, file.webkitRelativePath);
-                        }
-                        const res = await fetch('/upload_kb', { method: 'POST', body: formData });
-                        const data = await res.json();
-                        kbPath = data.kb_path || '';
+                logDiv.innerHTML = `<div class="log-entry log-SYSTEM">[SYSTEM] Launching sandboxed agent for task: ${taskVal}</div>`;
+
+                const kbFiles = document.getElementById('kb-picker').files;
+                let kbPath = '';
+                if (kbFiles.length > 0) {
+                    const formData = new FormData();
+                    for (let file of kbFiles) {
+                        formData.append('files', file, file.webkitRelativePath);
                     }
-
-                    const res = await fetch('/launch', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ task: taskVal, kb: kbPath })
-                    });
+                    const res = await fetch('/upload_kb', { method: 'POST', body: formData });
                     const data = await res.json();
-                    if (data.agent) {
-                        selectAgent(data.agent);
-                    }
+                    kbPath = data.kb_path || '';
+                }
+
+                const res = await fetch('/launch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ task: taskVal, kb: kbPath })
+                });
+                const data = await res.json();
+                if (data.agent) {
+                    selectAgent(data.agent);
                 }
             };
+
+            document.getElementById('task').addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    window.launchTask();
+                }
+            });
         </script>
     </body>
     </html>"""
