@@ -111,8 +111,8 @@ def setup_and_launch(
         cmd,
         cwd=str(host_path),
         env=env,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL,
+        stderr=log_handle,
         start_new_session=True,
     )
     (host_path / "agent.pid").write_text(str(proc.pid), encoding="utf-8")
