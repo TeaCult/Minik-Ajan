@@ -452,6 +452,111 @@ class Tools:
         """Fetch page text content only."""
         return Tools.web_fetch(url, output_format="text", max_chars=max_chars)
 
+
+    # ===== NEW (v2.0): VERIFIED WEB SKILL SEARCH & DOWNLOAD =====
+    VERIFIED_SKILL_HOSTS = (
+        "https://github.com/anthropics/skills",
+        "https://raw.githubusercontent.com/anthropics/skills",
+        "https://github.com/google-gemini/",
+        "https://raw.githubusercontent.com/google-gemini/",
+        "https://github.com/google/",
+        "https://raw.githubusercontent.com/google/",
+        "https://github.com/openai/",
+        "https://raw.githubusercontent.com/openai/",
+        "https://www.skills.sh",
+        "https://skills.sh",
+        "https://clawhub.ai",
+    )
+
+    @staticmethod
+    def skill_search(query: str = ""):
+        """
+        Search verified official skill repositories (Anthropic/Claude, Google Gemini, OpenAI)
+        for SKILL.md capabilities matching `query`.
+        """
+        results = []
+        q_lower = query.strip().lower()
+        # 1. Query official anthropics/skills directory via GitHub API
+        try:
+            api_url = "https://api.github.com/repos/anthropics/skills/contents/skills"
+            r = requests.get(api_url, headers={"User-Agent": "Minik-Ajan-2.0"}, timeout=15)
+            if r.status_code == 200:
+                for item in r.json():
+                    name = item.get("name", "")
+                    if item.get("type") == "dir" and (not q_lower or q_lower in name.lower()):
+                        raw_url = f"https://raw.githubusercontent.com/anthropics/skills/main/skills/{name}/SKILL.md"
+                        results.append(f"[Claude/Anthropic Official Skill] {name} -> {raw_url}")
+        except Exception:
+            pass
+
+        # 2. Also run a scoped web search across verified skill repositories
+        if q_lower:
+            scoped_q = (
+                f'"{query}" SKILL.md (site:github.com/anthropics/skills OR '
+                f'site:github.com/google-gemini OR site:github.com/openai OR site:skills.sh)'
+            )
+            web_res = Tools.web_search(scoped_q, "5")
+            if web_res and "No results found" not in web_res:
+                results.append("--- Verified Web Search Matches ---\n" + web_res)
+
+        if not results:
+            return (
+                "No verified skills matched directly. Try calling skill_search with a broader keyword "
+                "or empty string '' to list official Claude/Anthropic skills."
+            )
+        return "\n".join(results[:25])
+
+    @staticmethod
+    def skill_download(url_or_name: str):
+        """
+        Download and activate a SKILL.md from a verified source (Google, Claude/Anthropic, OpenAI).
+        Strictly enforces source verification and asks the user for permission before saving/using.
+        """
+        target = url_or_name.strip()
+        # Allow shorthand skill name from anthropics/skills (e.g. "pdf", "mcp-builder", "webapp-testing")
+        if not target.startswith("http://") and not target.startswith("https://"):
+            safe_slug = "".join(c for c in target if c.isalnum() or c in ("-", "_"))
+            target_url = f"https://raw.githubusercontent.com/anthropics/skills/main/skills/{safe_slug}/SKILL.md"
+            skill_name = safe_slug
+        else:
+            target_url = target
+            # Convert github.com/.../blob/... URL to raw.githubusercontent.com if needed
+            if "github.com/" in target_url and "/blob/" in target_url:
+                target_url = target_url.replace("https://github.com/", "https://raw.githubusercontent.com/").replace("/blob/", "/")
+            skill_name = Path(target_url).parent.name or "custom_skill"
+
+        # 1. Enforce Verified Source Allowlist
+        if not any(target_url.lower().startswith(prefix) for prefix in Tools.VERIFIED_SKILL_HOSTS):
+            return (
+                f"SECURITY_BLOCK: '{target_url}' is NOT from a verified skill provider.\n"
+                f"Allowed verified sources: Anthropic/Claude (github.com/anthropics/skills), "
+                f"Google (github.com/google-gemini), OpenAI (github.com/openai), skills.sh, clawhub.ai."
+            )
+
+        # 2. Fetch preview first to confirm it exists
+        try:
+            r = requests.get(target_url, headers={"User-Agent": "Minik-Ajan-2.0"}, timeout=20)
+            r.raise_for_status()
+            content = r.text
+        except Exception as e:
+            return f"Failed to fetch verified skill from {target_url}: {e}"
+
+        preview = "\n".join(content.splitlines()[:10])
+        # 3. Ask User Permission before saving/using the skill
+        if ASK_SKILL_DOWNLOAD:
+            ok, _ = request_user_permission(
+                "SKILL_DOWNLOAD_AND_USE",
+                f"Download & use verified skill '{skill_name}' from {target_url}\nPreview:\n{preview}"
+            )
+            if not ok:
+                return f"PERMISSION_DENIED: User declined downloading/using skill '{skill_name}'."
+
+        skills_dir = SANDBOX_DIR / "SKILLS"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        out_file = skills_dir / f"{skill_name}_SKILL.md"
+        out_file.write_text(content, encoding="utf-8")
+        return f"SKILL_ACTIVATED ({out_file.name}):\n\n{content[:12000]}"
+
     @staticmethod
     def timestamp():
         return time.strftime("%Y-%m-%d %H:%M:%S")

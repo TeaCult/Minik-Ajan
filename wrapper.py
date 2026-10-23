@@ -66,6 +66,8 @@ Available Tools (args:str):
     run_python_script <file_path>
     pip_install <packages>  # do not use concurrent to itself
     apt_install <packages> # do not use concurrent to itself
+    skill_search <query>: search verified official skills (Claude/Anthropic, Google, OpenAI)
+    skill_download <url_or_skill_name>: download & use a verified SKILL.md (asks user permission first)
     timestamp: gets current timestamp
     finish: finishes entire session and exits from sandbox environment. WILL BE CALLED WHEN TASK IS FINISHED or is_impossible is True
 
