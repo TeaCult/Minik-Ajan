@@ -1,0 +1,15 @@
+# Environment & Secrets
+.env
+*.key
+
+# Agent runtime workspaces & logs
+AGENT_RUNS/
+kb_uploads/
+raw_activity/
+__pycache__/
+*.pyc
+STATE.json
+INCOMING_MESSAGE.md
+PERMISSION_REQUEST.json
+PERMISSION_RESPONSE.json
+session_log*.txt
