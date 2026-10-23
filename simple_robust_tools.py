@@ -22,19 +22,139 @@ import json
 import uuid
 
 
+
+# ==========================================
+# SANDBOX & USER PERMISSION GATE (v2.0)
+# ==========================================
+SANDBOX_DIR = Path(os.getenv("AGENT_WORK_DIR", os.getcwd())).resolve()
+ASK_OUTSIDE_DIR = os.getenv("ASK_OUTSIDE_DIR", "1") == "1"
+ASK_BINARY_EXEC = os.getenv("ASK_BINARY_EXEC", "1") == "1"
+ASK_SUDO = os.getenv("ASK_SUDO", "1") == "1"
+ASK_SKILL_DOWNLOAD = os.getenv("ASK_SKILL_DOWNLOAD", "1") == "1"
+
+
+def request_user_permission(category: str, detail: str, requires_sudo: bool = False) -> tuple[bool, str]:
+    """
+    Ask the user for explicit permission before performing sensitive actions:
+    - Accessing files outside SANDBOX_DIR
+    - Running binary/shell commands
+    - Running sudo / apt_install commands (Special Sudo Gate)
+    - Downloading external skills from the web
+
+    Works both in interactive terminal (/dev/tty) and via PERMISSION_REQUEST.json
+    so the Orchestrator CLI and Web UI (server.py) can display an approval modal.
+    """
+    req_id = uuid.uuid4().hex[:8]
+    req_file = SANDBOX_DIR / "PERMISSION_REQUEST.json"
+    resp_file = SANDBOX_DIR / "PERMISSION_RESPONSE.json"
+
+    badge = "🛑 [SUDO PERMISSION REQUIRED / SUDO İZNİ GEREKLİ]" if requires_sudo else f"⚠️  [PERMISSION REQUEST / İZİN İSTEĞİ: {category}]"
+    prompt_msg = (
+        f"\n{'='*65}\n"
+        f"{badge}\n"
+        f"Sandbox Dir : {SANDBOX_DIR}\n"
+        f"Action      : {detail}\n"
+        f"{'='*65}"
+    )
+
+    # Write request file so Web UI / Orchestrator can also see and answer it
+    req_payload = {
+        "id": req_id,
+        "category": category,
+        "detail": detail,
+        "requires_sudo": requires_sudo,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        if resp_file.exists():
+            resp_file.unlink()
+        req_file.write_text(json.dumps(req_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    # If launched directly in an interactive terminal, prompt via /dev/tty alongside file polling
+    if os.getenv("PERMISSION_MODE", "interactive") == "auto_approve":
+        if req_file.exists():
+            req_file.unlink()
+        return True, ""
+
+    try:
+        # Try opening controlling terminal directly if available and not in background daemon mode
+        if os.getenv("INTERACTIVE_TTY", "1") == "1" and os.isatty(0):
+            print(prompt_msg, file=sys.stderr, flush=True)
+            ans = input("Approve / Onayla? [y/N]: ").strip().lower()
+            sudo_pw = ""
+            if ans in ("y", "yes", "e", "evet") and requires_sudo:
+                import getpass
+                sudo_pw = getpass.getpass("Enter sudo password (leave empty if passwordless/cached): ")
+            if req_file.exists():
+                req_file.unlink()
+            return ans in ("y", "yes", "e", "evet"), sudo_pw
+    except Exception:
+        pass
+
+    # Otherwise wait for Orchestrator CLI or Web UI to write PERMISSION_RESPONSE.json
+    print(prompt_msg + "\nWaiting for user approval via Orchestrator / Web UI...", file=sys.stderr, flush=True)
+    start_wait = time.time()
+    while time.time() - start_wait < 300:
+        if resp_file.exists():
+            try:
+                data = json.loads(resp_file.read_text(encoding="utf-8"))
+                resp_file.unlink()
+                if req_file.exists():
+                    req_file.unlink()
+                approved = str(data.get("approved", "false")).lower() in ("true", "1", "yes", "y", "evet", "e")
+                sudo_pw = data.get("sudo_password", "")
+                return approved, sudo_pw
+            except Exception:
+                pass
+        time.sleep(0.5)
+
+    if req_file.exists():
+        req_file.unlink()
+    return False, ""
+
+
+def resolve_sandbox_path(raw_path: str, action_name: str = "file_access") -> tuple[bool, Path | str]:
+    """
+    Resolves a path relative to SANDBOX_DIR.
+    If the target escapes SANDBOX_DIR (e.g. '../' or '/etc/passwd'), prompts user for permission.
+    """
+    p = Path(raw_path)
+    resolved = (p if p.is_absolute() else (SANDBOX_DIR / p)).resolve()
+
+    # Check if resolved path is inside SANDBOX_DIR
+    is_inside = (resolved == SANDBOX_DIR) or (SANDBOX_DIR in resolved.parents)
+    if not is_inside and ASK_OUTSIDE_DIR:
+        ok, _ = request_user_permission(
+            "OUTSIDE_SANDBOX_DIRECTORY",
+            f"Tool '{action_name}' wants to access path outside sandbox: {resolved}"
+        )
+        if not ok:
+            return False, f"PERMISSION_DENIED: Access outside sandbox ({resolved}) was rejected by user."
+    return True, resolved
+
+
 class Tools:
     @staticmethod
     def read(path):
+        ok, target = resolve_sandbox_path(path, "read")
+        if not ok:
+            return target
         try:
-            with open(path, "r") as f:
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
                 return f.read(10_000_000)
         except Exception as e:
             return f"Error: {e}"
 
     @staticmethod
     def write(path, content):
+        ok, target = resolve_sandbox_path(path, "write")
+        if not ok:
+            return target
         try:
-            with open(path, "w") as f:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
                 f.write(content)
             return f"Written {path}"
         except Exception as e:
@@ -42,15 +162,22 @@ class Tools:
 
     @staticmethod
     def list(path="."):
+        ok, target = resolve_sandbox_path(path, "list")
+        if not ok:
+            return target
         try:
-            return "\n".join(os.listdir(path))
+            return "\n".join(sorted(os.listdir(target)))
         except Exception as e:
             return f"Error listing {path}: {e}"
 
     @staticmethod
     def append(path, content):
+        ok, target = resolve_sandbox_path(path, "append")
+        if not ok:
+            return target
         try:
-            with open(path, "a") as f:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "a", encoding="utf-8") as f:
                 f.write(content)
             return f"Appended to {path}"
         except Exception as e:
@@ -58,23 +185,29 @@ class Tools:
 
     @staticmethod
     def mkdir(path):
+        ok, target = resolve_sandbox_path(path, "mkdir")
+        if not ok:
+            return target
         try:
-            os.makedirs(path, exist_ok=True)
+            os.makedirs(target, exist_ok=True)
             return f"Created directory {path}"
         except Exception as e:
             return f"Error creating directory {path}: {e}"
 
     @staticmethod
     def edit(path, old, new, occ=1):
+        ok, target = resolve_sandbox_path(path, "edit")
+        if not ok:
+            return target
         try:
-            with open(path, "r") as f:
+            with open(target, "r", encoding="utf-8") as f:
                 content = f.read()
             try:
                 occ_int = int(occ)
             except ValueError:
                 return f"Error: Occurrence '{occ}' is not an integer"
             new_content = content.replace(old, new, occ_int)
-            with open(path, "w") as f:
+            with open(target, "w", encoding="utf-8") as f:
                 f.write(new_content)
             return f"Edited {path}"
         except Exception as e:
@@ -83,32 +216,60 @@ class Tools:
     @staticmethod
     def run_shell_command(cmd):
         try:
-            result = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+            needs_sudo = any(tok in f" {cmd} " for tok in (" sudo ", " su ", " pkexec ", " apt ", " apt-get ", " pacman ", " systemctl "))
+            if needs_sudo and ASK_SUDO:
+                ok, sudo_pw = request_user_permission("SUDO_COMMAND", f"run_shell_command: {cmd}", requires_sudo=True)
+                if not ok:
+                    return "PERMISSION_DENIED: User rejected sudo/privileged command execution."
+                if sudo_pw and "sudo " in cmd and "sudo -S" not in cmd:
+                    cmd = cmd.replace("sudo ", "sudo -S ", 1)
+                    result = subprocess.run(cmd, shell=True, input=sudo_pw + "\n", text=True, capture_output=True, cwd=str(SANDBOX_DIR))
+                    return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
+            elif ASK_BINARY_EXEC:
+                ok, _ = request_user_permission("BINARY_COMMAND", f"run_shell_command: {cmd}", requires_sudo=False)
+                if not ok:
+                    return "PERMISSION_DENIED: User rejected binary/shell command execution."
+
+            result = subprocess.run(cmd, shell=True, text=True, capture_output=True, cwd=str(SANDBOX_DIR))
             return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
         except Exception as e:
             return f"Execution failed: {e}"
 
     @staticmethod
     def run_shell_script(path):
+        ok_path, target = resolve_sandbox_path(path, "run_shell_script")
+        if not ok_path:
+            return target
+        if ASK_BINARY_EXEC:
+            ok, _ = request_user_permission("SHELL_SCRIPT", f"bash {target}")
+            if not ok:
+                return "PERMISSION_DENIED: User rejected shell script execution."
         try:
-            result = subprocess.run(["bash", path], text=True, capture_output=True)
+            result = subprocess.run(["bash", str(target)], text=True, capture_output=True, cwd=str(SANDBOX_DIR))
             return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
         except Exception as e:
             return f"Execution failed: {e}"
 
     @staticmethod
     def run_python_script(path):
+        ok_path, target = resolve_sandbox_path(path, "run_python_script")
+        if not ok_path:
+            return target
         try:
-            result = subprocess.run([sys.executable, path], text=True, capture_output=True)
+            result = subprocess.run([sys.executable, str(target)], text=True, capture_output=True, cwd=str(SANDBOX_DIR))
             return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
         except Exception as e:
             return f"Execution failed: {e}"
 
     @staticmethod
     def pip_install(pkgs):
+        if ASK_BINARY_EXEC:
+            ok, _ = request_user_permission("PIP_INSTALL", f"pip install {pkgs}")
+            if not ok:
+                return "PERMISSION_DENIED: User rejected pip package installation."
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "pip", "install"] + pkgs.split(" "), text=True, capture_output=True
+                [sys.executable, "-m", "pip", "install"] + pkgs.split(" "), text=True, capture_output=True, cwd=str(SANDBOX_DIR)
             )
             return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}"
         except Exception as e:
@@ -116,13 +277,22 @@ class Tools:
 
     @staticmethod
     def apt_install(pkgs):
+        if ASK_SUDO:
+            ok, sudo_pw = request_user_permission("SUDO_APT_INSTALL", f"sudo apt-get install -y {pkgs}", requires_sudo=True)
+            if not ok:
+                return "PERMISSION_DENIED: User rejected sudo package installation (apt_install)."
+        else:
+            sudo_pw = ""
         try:
             if "apt-get" in os.popen("ps -ef").read():
                 return "apt_install (apt-get install) cannot be used concurently !"
 
-            subprocess.run(["apt-get", "update"], text=True, capture_output=True)
+            prefix = ["sudo", "-S"] if sudo_pw else (["sudo"] if os.geteuid() != 0 else [])
+            inp = (sudo_pw + "\n") if sudo_pw else None
+            subprocess.run(prefix + ["apt-get", "update"], input=inp, text=True, capture_output=True)
             result = subprocess.run(
-                ["apt-get", "install", "-y"] + pkgs.split(" "),
+                prefix + ["apt-get", "install", "-y"] + pkgs.split(" "),
+                input=inp,
                 text=True,
                 capture_output=True,
             )
@@ -145,13 +315,36 @@ class Tools:
 
     @staticmethod
     def web_search(query, num_results="5"):
+        """Search the web via DDGS with automatic fallback to DuckDuckGo HTML."""
+        num = int(num_results)
         try:
             from duckduckgo_search import DDGS
             with DDGS() as ddgs:
                 results = []
-                for r in ddgs.text(query, max_results=int(num_results)):
+                for r in ddgs.text(query, max_results=num):
                     results.append(f"Title: {r['title']}\nSnippet: {r['body']}\nURL: {r['href']}\n---")
-                return "\n".join(results) if results else "No results found"
+                if results:
+                    return "\n".join(results)
+        except Exception:
+            pass
+
+        # Fallback: zero-dependency DuckDuckGo HTML scrape
+        try:
+            import urllib.parse, re
+            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            matches = re.findall(
+                r'<a[^>]*class="result__a"[^>]*>(.*?)</a>.*?<a[^>]*class="result__url"[^>]*>(.*?)</a>.*?<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
+                r.text[:60000],
+                re.DOTALL,
+            )
+            formatted = []
+            for title, href, snippet in matches[:num]:
+                clean_t = re.sub(r"<[^>]+>", "", title).strip()
+                clean_u = re.sub(r"<[^>]+>", "", href).strip()
+                clean_s = re.sub(r"<[^>]+>", "", snippet).strip()
+                formatted.append(f"Title: {clean_t}\nSnippet: {clean_s}\nURL: {clean_u}\n---")
+            return "\n".join(formatted) if formatted else "No results found"
         except Exception as e:
             return f"Search failed: {e}"
 
