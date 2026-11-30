@@ -1,985 +1,746 @@
+"""
+Minik-Ajan v3 Core Loop (wrapper.py)
+------------------------------------
+Monolithic, lean agent engine combining:
+  - Native OpenAI-compatible function calling (DeepInfra & OpenRouter via requests.Session(trust_env=False))
+  - In-process ToolRuntime execution (read-before-edit SHA-256 locks, outbound secret redaction, SkillRegistry)
+  - Pinned SKILL.md playbooks that survive context compaction
+  - Mechanical verification gate (py_compile on modified Python files + honest failed/blocked exits)
+  - Exact provider token + USD cost telemetry (run_metrics.json)
+
+Why Session(trust_env=False):
+  Python `requests` auto-reads ~/.netrc and silently overrides `Authorization: Bearer ...` with Basic Auth
+  for matching hosts (causing HTTP 401). Disabling trust_env keeps ~/.netrc strictly for our explicit Bearer lookup.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
 import os
 import re
-import json
 import shutil
 import subprocess
 import sys
-import concurrent.futures
-import requests
 import time
-try:
-    from json_repair import repair_json
-except ImportError:
-    repair_json = lambda s: s
+import uuid
+from pathlib import Path
+from typing import Any
 
-def load_dotenv_simple():
-    """Lightweight .env loader so python-dotenv is not required."""
-    from pathlib import Path
-    for candidate in [Path.cwd() / "config.env", Path.cwd() / ".env", Path(__file__).resolve().parent / "config.env", Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / "config.env", Path(__file__).resolve().parent.parent / ".env"]:
-        if candidate.exists():
-            for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-            break
+import requests
+
+# Ensure sibling imports work whether invoked from repo root or AGENT_RUNS/<id>
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from simple_robust_tools import (  # noqa: E402
+    TOOL_SCHEMAS,
+    ToolRuntime,
+    load_dotenv_simple,
+    resolve_llm_provider,
+)
 
 load_dotenv_simple()
 
-import traceback
-import uuid
-from functools import partial
-from pathlib import Path
+# Dedicated HTTP session: never let requests auto-inject ~/.netrc Basic Auth over Bearer headers.
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.trust_env = False
 
+DEBUG_FLOW = os.getenv("DEBUG_FLOW", "0") == "1"
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
-
-ANTI_HALLUCINATION = """
-
-ANTI-HALLUCINATION & VERIFICATION GUARDRAILS:
-1. NEVER ASSUME SUCCESS: Just because you executed a tool does not mean it worked. You MUST observe the tool's output to confirm success before proceeding.
-2. GROUNDED TRUTH: Do not make up file paths, code blocks, or data. Rely EXCLUSIVELY on the exact outputs provided by `read`, `list`, `web_search`, or `run_shell`. 
-3. VERIFY AFTER WRITE: If you use `write`, `append`, or `edit`, you MUST use `read` or `run_shell` (e.g., `cat`, `ls -la`, or running the script) in the NEXT turn to verify the file was created and is correct.
-4. STOP ON FAILURE: If a required tool step fails, DO NOT pretend it succeeded. Analyze the error output and correct your approach.
-
-"""
-
-TOOLS_AND_SKILLS = """
-  
-You can only use web fetch and web search concurrently. Other tools must be used one at a time !
- 
-Available Tools (args:str):
-    list <path>
-    mkdir <path>
-    read <path>
-    write <path> <content>
-    append <path> <content>
-    edit(path, old, new, occurrence)  # all args str
-    web_search(query, num_results)  # all args str
-    web_fetch_txt <url> <max_chars>
-    web_fetch_txt2file <url> <file_path> <raw> gets the complete page to a file , send "1" for raw to get raw html
-    run_shell_command <command>
-    run_shell_script <file_path>
-    run_python_script <file_path>
-    pip_install <packages>  # do not use concurrent to itself
-    apt_install <packages> # do not use concurrent to itself
-    skill_search <query>: search verified official skills (Claude/Anthropic, Google, OpenAI)
-    skill_download <url_or_skill_name>: download & use a verified SKILL.md (asks user permission first)
-    timestamp: gets current timestamp
-    finish: finishes entire session and exits from sandbox environment. WILL BE CALLED WHEN TASK IS FINISHED or is_impossible is True
-
-All tool arguments must be strings (str)
-
-Available SKILLs:
-    You can get SKILL files from github or clawhub.ai sites when needed.
-    Apply them carefully.
-  
-PAYWALL TRAP: web_search and web_fetch tools are very superior,
-If you cannot access a site (404 or Paywalled or blocked) forget that site and continue for others.
-  
-"""
-
-IT_TASK_PROMPT = (
-    """
-You are an agentic system that thinks acts and observe. 
-Be mindfull of remaining ReAct Loops, you need to finish task in time.
-if a TASK impossible to perform should be proven and documented to REPORT.md,
-Do not give up without making a valid point that it cant be done.
-
-IMPORTANT: You must ONLY output a valid JSON object in the exact following schema:
-{
-  "thought": "Your thoughts on what to do next",
-  "tool_calls": [
-    {
-      "name": "tool_name_here",
-      "arguments": ["arg1", "arg2"]
-    }
-  ],
-  "before": "One sentence summary of one step before",
-  "critical": "What failed what passed list from one step before",
-  "is_impossible": "True" if task proven to be impossible or needs user inervention like missing passwords etc
+FINISH_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "finish",
+        "description": (
+            "End the current task and return a concise factual report. "
+            "Use status='completed' ONLY when all requested changes/checks are genuinely verified. "
+            "Use status='failed' or 'blocked' honestly if a target does not exist or verification fails."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["completed", "failed", "blocked"],
+                    "description": "Honest outcome status of the task.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise factual summary citing exact file paths, edits, and verification results.",
+                },
+            },
+            "required": ["status", "summary"],
+        },
+    },
 }
 
-OUTPUT CAP : Your outputs are capped to 512 tokens that includes thinking, So try to think and answer briefly, 
-When you feel you are stuck make specific web searches to get latest information.
+ALL_TOOL_SCHEMAS: list[dict[str, Any]] = list(TOOL_SCHEMAS) + [FINISH_TOOL_SCHEMA]
 
-When TASK is finished you will present your work as a REPORT.md for audit , 
-you must prepare a final PAYLOAD.zip adding additional files too because user will dowload from a remote location .
-This is important because REPORT.md and TASK_PROGRESS.md files will be auidited for task qualiy.
-
-THERE MAY BE <__INCOMING_MESSAGE_INTERRUPTION__:<content>> between messages, 
-regard them as task redirection and adjust your methods to accomplish the main task or the main task itself. 
-
-"""
-    + ANTI_HALLUCINATION
-    + TOOLS_AND_SKILLS
-    + "Time: "
-    + time.ctime()
-)
 
 # ==========================================
-# BILINGUAL AUTO-DETECTION (TR / EN)
+# LANGUAGE DETECTION & SYSTEM PROMPTS
 # ==========================================
 def detect_language(text: str) -> str:
-    """
-    Automatically detect if the user prompt is in Turkish ('tr') or English ('en').
-    Respects AGENT_LANG env var if explicitly set to 'tr' or 'en'.
-    """
-    forced = os.getenv("AGENT_LANG", "auto").strip().lower()
-    if forced in ("tr", "turkish", "türkçe"):
-        return "tr"
-    if forced in ("en", "english", "ingilizce"):
-        return "en"
-
-    # Check Turkish-specific characters and common Turkish task words
+    env_lang = os.getenv("AGENT_LANG", "auto").lower().strip()
+    if env_lang in ("tr", "en"):
+        return env_lang
     tr_chars = set("çğıöşüÇĞİÖŞÜ")
-    if any(ch in tr_chars for ch in text):
+    if any(c in tr_chars for c in text):
         return "tr"
-
+    tr_words = {
+        "ve", "bir", "icin", "olarak", "dosya", "olustur", "yaz", "duzelt",
+        "kontrol", "rapor", "arastir", "analiz", "kod", "hata", "nasil",
+    }
     words = set(re.findall(r"[a-zA-Z]+", text.lower()))
-    tr_words = {"ve", "bir", "icin", "ile", "olarak", "bu", "su", "yaz", "olustur", "hesapla", "dosya", "klasor", "nedir", "nasil", "kontrol", "rapor"}
-    if len(words.intersection(tr_words)) >= 2:
+    if len(words & tr_words) >= 2:
         return "tr"
     return "en"
 
 
-ANTI_HALLUCINATION_TR = """
+SYSTEM_PROMPT_EN = """You are Minik-Ajan v3, a disciplined, grounded autonomous engineering and research agent.
 
-🛑 HALÜSİNASYON ÖNLEME VE DOĞRULAMA KURALLARI:
-1. ASLA VARSAYIM YAPMA: Bir aracı çalıştırmış olman başarılı olduğu anlamına gelmez. Devam etmeden önce aracın çıktısını mutlaka gözlemle ve doğrula.
-2. GERÇEK VERİYE DAYAN: Dosya yollarını, kod bloklarını veya verileri uydurma. Yalnızca `read`, `list`, `web_search` veya `run_shell_command` çıktılarına güven.
-3. YAZDIKTAN SONRA DOĞRULA: `write`, `append` veya `edit` kullandıysan bir sonraki adımda `read` veya `list` ile dosyanın gerçekten oluştuğunu doğrula.
-4. HATADA DUR VE DÜZELT: Bir adım hata verirse başarılı olmuş gibi davranma; hata çıktısını analiz edip yaklaşımını düzelt.
-
+Core operating principles:
+1. Navigate before editing: use `find_files`, `file_outline`, `grep_search`, and `read_range` to locate exact targets without dumping whole large files.
+2. Read before edit: always inspect the target file region before calling `edit`, and prefer minimal targeted diffs over rewriting entire files.
+3. Follow Skills: if any skill in the Skill Index below matches the task, call `load_skill` immediately and follow its instructions strictly.
+4. Verify mechanically: run real commands (`run_python_script`, `run_shell_command`, `git_diff`) to confirm behavior before calling `finish(status="completed")`.
+5. Never hallucinate or fabricate success: if a requested file, function, symbol, or test cannot be satisfied or fails verification, call `finish(status="failed")` or `finish(status="blocked")` with the exact evidence.
+6. Keep outputs concise, factual, and tool-driven. Never invent tool results or file contents.
 """
 
-IT_TASK_PROMPT_TR = (
-    """
-Sen düşünen, eyleme geçen ve gözlemleyen (ReAct) otonom bir yapay zeka ajanısın.
-Kalan ReAct döngü sayısına dikkat et ve görevi zamanında tamamla.
-Eğer görev imkansızsa bunu kanıtlarıyla REPORT.md dosyasına belgele.
+SYSTEM_PROMPT_TR = """Sen Minik-Ajan v3, disiplinli ve gerçeklere dayalı otonom bir mühendislik ve araştırma ajanısın.
 
-ÖNEMLİ: Yanıt olarak SADECE aşağıdaki JSON şemasında geçerli bir JSON nesnesi üretmelisin (JSON anahtarları İngilizce kalmalı, içerik ve düşünceler TÜRKÇE olmalıdır):
-{
-  "thought": "Bir sonraki adımda ne yapacağına dair Türkçe düşüncelerin",
-  "tool_calls": [
-    {
-      "name": "arac_adi",
-      "arguments": ["arg1", "arg2"]
-    }
-  ],
-  "before": "Bir önceki adımın tek cümlelik Türkçe özeti",
-  "critical": "Önceki adımda neyin başarılı neyin başarısız olduğunun Türkçe özeti",
-  "is_impossible": "False" veya imkansızsa "True"
-}
-
-ÇIKTI SINIRI: Düşünme dahil çıktın 512 token ile sınırlıdır; kısa, net ve doğrudan düşün.
-Takıldığında güncel bilgi almak için `web_search` kullan, resmi yetenekler için `skill_search` ve `skill_download` araçlarını kullan.
-Görev bittiğinde çalışmanı denetim (audit) için TÜRKÇE olarak `REPORT.md` dosyasına yaz, ilerlemeni `TASK_PROGRESS.md` içinde tut ve `PAYLOAD.zip` oluştur.
-Mesajlar arasında `<INCOMING_MESSAGE_INTERRUPTION : ...>` görürsen bunu kullanıcının canlı yönlendirmesi olarak kabul et ve görevi buna göre güncelle.
+Temel çalışma ilkelerin:
+1. Düzenlemeden önce keşfet: büyük dosyaları tamamen okumak yerine `find_files`, `file_outline`, `grep_search` ve `read_range` ile tam hedefleri bul.
+2. Okumadan düzenleme: `edit` çağırmadan önce ilgili bölgeyi oku; tüm dosyayı yeniden yazmak yerine küçük, nokta atışı diff'ler uygula.
+3. Skill'lere uy: aşağıdaki Skill Index içinde görevle eşleşen bir skill varsa hemen `load_skill` çağır ve kurallarına kesin olarak uy.
+4. Mekanik doğrulama yap: `finish(status="completed")` demeden önce gerçek komutlarla (`run_python_script`, `run_shell_command`, `git_diff`) sonucu doğrula.
+5. Asla uydurma veya sahte başarı bildirme: istenen dosya, fonksiyon veya test mevcut değilse ya da doğrulama başarısız olursa exact kanıtlarla `finish(status="failed")` veya `finish(status="blocked")` çağır.
+6. Kısa, kanıta dayalı ve araç odaklı çalış.
 """
-    + ANTI_HALLUCINATION_TR
-    + TOOLS_AND_SKILLS
-    + "Tarih/Saat: "
-    + time.ctime()
-)
-
-
-
-def ultimate_planner(task_description, parent_context="Master Plan"):
-    """Generates a DAG-aware execution plan."""
-    planner_prompt = f"""You are a Master Orchestration AI. 
-Your job is to break down tasks into a Directed Acyclic Graph (DAG) of execution steps.
-THE IS_ATOMIC THRESHOLD (CRITICAL HEURISTIC):
-To determine if a step is atomic (true) or needs recursive breakdown (false), use this strict operational heuristic:
-- "is_atomic": true -> COHESIVE EXECUTION. The task is a single, cohesive unit of work that one agent can execute in a single continuous session using available tools. It operates on existing inputs and produces a direct output without needing intermediate milestones. 
-  (e.g., "Draft a summary document", "Extract data from a provided file", "Execute a script").
-- "is_atomic": false -> MULTI-PHASE MILESTONE. The task encapsulates multiple divergent sub-phases, requires coordinating entirely different domains of work, or generates intermediate states that must be separately verified before proceeding. 
-  (e.g., "Execute a comprehensive multi-stage launch", "Build and deploy a full system architecture", "Conduct a multi-variable research project").
-- ANTI-FRACTAL GUARDRAIL (DEFAULT TO TRUE): LLMs have a tendency to over-complicate simple tasks. If a task is simply reading data, manipulating files, synthesizing text, or writing a block of code, it MUST be "is_atomic": true. Do NOT recursively break down basic file/data operations.
-THE UNIVERSAL LOGIC PROGRESSION:
-1. Readiness: Verify baseline access, credentials, or core tools.
-2. Assessment: Inventory the current environment/state.
-3. Execution: Break the core work into steps (Sequential or Parallel).
-4. Validation: Verify the system is running successfully.
-CRITICAL GUARDRAILS (Obey strictly):
-1. STATEFUL DAG LOGIC: To prevent race conditions, every step MUST declare what it `requires` (prerequisites from previous steps) and what it `exports` (resources created for future steps). 
-2. RECURSION TRIGGER: If a step is too large to execute in 10 minutes, mark `"is_atomic": false`. This tells the system to recursively break it down later. If it is a simple, executable action, mark `"is_atomic": true`.
-3. NO RESEARCH TRAPS: Do not create steps to "search the web" or "query databases" for how to do the task. Plan the ACTUAL execution of the task.
-4. PARALLELISM: Group independent actions into the `parallel_actions` array. IF step B requires an export from step A, they CANNOT be parallel.
-5. EXPLICIT VERIFICATION: Every step that creates or modifies a state (e.g., writing code, deploying) MUST be immediately followed by an atomic "Verification" step that tests the output (e.g., running tests, curling an endpoint). 
-6. NO ASSUMED STATE: Never assume external environments or dependencies exist. Always plan a readiness step to check them (e.g., `ls`, `ping`, `read`).
-OUTPUT FORMAT:
-You must output EXCLUSIVELY valid JSON. No markdown formatting, no intro, no outro.
-{{
-  "task": "{task_description}",
-  "context": "{parent_context}",
-  "plan": [
-    {{
-      "step_id": "step_1",
-      "description": "<action to verify readiness>",
-      "is_atomic": true,
-      "requires": [],
-      "exports": ["AWS_CREDENTIALS_VERIFIED"]
-    }},
-    {{
-      "parallel_actions": [
-        {{
-          "step_id": "step_2a",
-          "description": "<first parallel infrastructure action>",
-          "is_atomic": false,
-          "requires": ["AWS_CREDENTIALS_VERIFIED"],
-          "exports": ["AWS_VPC_ID"]
-        }},
-        {{
-          "step_id": "step_2b",
-          "description": "<second parallel architecture action>",
-          "is_atomic": true,
-          "requires": ["AWS_CREDENTIALS_VERIFIED"],
-          "exports": ["DOCKER_IMAGE_URL"]
-        }}
-      ]
-    }},
-    {{
-      "step_id": "step_3",
-      "description": "<next sequential action that depends on previous exports>",
-      "is_atomic": true,
-      "requires": ["AWS_VPC_ID", "DOCKER_IMAGE_URL"],
-      "exports": ["LIVE_DEPLOYMENT_URL"]
-    }}
-  ]
-}}
-IMPORTANT: Final Report of this complex task should be always in REPORT.md  
-"""
-    messages = [
-        {"role": "system", "content": planner_prompt},
-        {"role": "user", "content": f"Begin planning task: {task_description}"},
-    ]
-    raw_llm_output = llm_docker(messages, model=PLANNER_MODEL)
-    return raw_llm_output
-
-
-def build_scoped_task(description, required_inputs):
-    """Wraps the task description with strict state boundaries based on DAG inputs."""
-    if required_inputs:
-        inputs_string = ", ".join(required_inputs)
-        return (
-            f"{description}\n\n"
-            f"CRITICAL STATE BOUNDARY: You ONLY have access to these specific prerequisite inputs/exports from previous steps: [{inputs_string}]. "
-            f"Do not write any steps to generate, find, or provision these inputs, as they already exist. Do not hallucinate other data sources."
-        )
-    else:
-        return (
-            f"{description}\n\n"
-            f"CRITICAL STATE BOUNDARY: You have NO prerequisites or inputs provided. This is a cold-start task."
-        )
-
-
-def execute_recursive_planner(task_string):
-    full_plan = ultimate_planner("Root Architecture", task_string)
-    for item in full_plan.get("plan", []):
-        if "parallel_actions" in item:
-            for sub_item in item["parallel_actions"]:
-                if not sub_item.get("is_atomic", True):
-                    print(f"Recursively planning complex task: {sub_item['description']}")
-                    scoped_task = build_scoped_task(
-                        description=sub_item["description"],
-                        required_inputs=sub_item.get("requires", []),
-                    )
-                    detailed_sub_plan = ultimate_planner(task_description=scoped_task, parent_context=task_string)
-                    sub_item["sub_plan"] = detailed_sub_plan
-        else:
-            if not item.get("is_atomic", True):
-                print(f"Recursively planning complex task: {item['description']}")
-                scoped_task = build_scoped_task(
-                    description=item["description"],
-                    required_inputs=item.get("requires", []),
-                )
-                detailed_sub_plan = ultimate_planner(task_description=scoped_task, parent_context=task_string)
-                item["sub_plan"] = detailed_sub_plan
-    return full_plan
-
-
-def atomic_task_audit(task_text, task_progress, report, ls_output):
-    """Run quality audit on agent output. Returns dict with status/issues/fixes."""
-    auditor_prompt = (
-        """You are an auditor AI. Check atomic‑task completion and quality. 
-The date innormation TODAY is given to you multiple times, 
-be mindful of the date and TRY NOT TO GIVE FALSE-POSITIVE about LLM halluciantions.
-
-Is the task complete and of the required quality?  
-If there are hidden fused tasks , neglected due to language barrier, first split the task 
-subtasks and check one by one , think throughly and then decide the completeness. 
-Do not let subtle questions and tasks to get ignored. Force the agent to adress them too in your review. 
-
-If the task is complete and of the required quality, respond **only** with a JSON
-object that contains:
-
-{"status":"PASS","issues":[],"fixes":[]}
-
-If the task is NOT complete or fails quality, respond **only** with a JSON
-object that contains:
-
-{
-  "status":"FAIL",
-  "issues":[<human‑readable list of what is wrong>],
-  "fixes":[<concrete actions needed to fix the issues>]
-}
-
-task.md:
-__TASK__
-
-REPORT.md:
-__FINAL_REPORT__
-
-TASK_PROGRESS.md: (For additional information only - Only FINAL_REPORT is required to fullfill the TASK)
-__TASK_PROGRESS__
-
-ls: 
-__LS-A__
-
-TODAY: 
-"""
-        + time.ctime()
-    )
-
-    full_prompt = (
-        auditor_prompt.replace("__TASK__", task_text)
-        .replace("__TASK_PROGRESS__", task_progress)
-        .replace("__FINAL_REPORT__", report)
-        .replace("__LS-A__", ls_output)
-    )
-    messages = [
-        {"role": "system", "content": full_prompt},
-        {"role": "user", "content": "Begin task."},
-    ]
-
-    raw_llm_output = llm_docker(messages, model=PLANNER_MODEL)
-    return raw_llm_output
-
-
-def run_audit():
-    """Consolidated audit: reads task files, runs auditor, writes feedback. Returns (status, audit_dict)."""
-    try:
-        with (
-            open(f"{WORK_DIR}/task.md", "r") as tf,
-            open(f"{WORK_DIR}/TASK_PROGRESS.md", "r") as pf,
-            open(f"{WORK_DIR}/REPORT.md", "r") as rf,
-        ):
-            task_text, task_progress, report = tf.read(), pf.read(), rf.read()
-    except FileNotFoundError as fnf:
-        msg = f"AUDIT: required file missing → {fnf}"
-        with open(f"{WORK_DIR}/INCOMING_MESSAGE.md", "w") as im:
-            im.write(msg)
-        log_event("AUDIT", msg)
-        return "ERROR", {"status": "ERROR", "issues": [str(fnf)], "fixes": []}
-
-    try:
-        ls_result = subprocess.run(["ls", "-lah"], capture_output=True, text=True, timeout=10)
-        ls_output = ls_result.stdout
-    except Exception as e:
-        ls_output = f"ls failed: {e}"
-
-    try:
-        audit_raw = atomic_task_audit(task_text, task_progress, report, ls_output)
-        audit = audit_raw if isinstance(audit_raw, dict) else json.loads(audit_raw)
-        audit_str = json.dumps(audit, ensure_ascii=False, indent=2)
-        status = audit.get("status", "").upper()
-        log_event("AUDIT", audit_str)
-        return status, audit
-    except Exception as exc:
-        tb = traceback.format_exc()
-        err = f"AUDIT exception → {exc}\n{tb}"
-        with open(f"{WORK_DIR}/INCOMING_MESSAGE.md", "w") as im:
-            im.write(err)
-        log_event("AUDIT", err)
-        return "ERROR", {"status": "ERROR", "issues": [str(exc)], "fixes": []}
-
-
-def check_repetition(memory_str):
-    repeat_audit = """
-You are an auditor AI asistant. Check following Memory Fragments to decide if the model starts to repeat itself:
-
-Respond **only** with a JSON object
-
-if agent cannot circumvent a problem and stuck and repeats itself respond with: 
-    {"is_repeating":"True"}
-if agent flows normally respond with:
-    {"is_repeating":"False"}
-
-___TASK_MEMORY___
-""".replace(
-        "___TASK_MEMORY___", memory_str
-    )
-
-    messages = [
-        {"role": "system", "content": repeat_audit},
-        {"role": "user", "content": "Begin task."},
-    ]
-
-    raw_llm_output = llm_docker(messages)
-    return raw_llm_output
 
 
 # ==========================================
-# LLM CONFIGURATION - OpenRouter Direct API
+# LOGGING & CONTROL CHANNEL
 # ==========================================
+class SessionLogger:
+    def __init__(self, log_file: Path | None):
+        self.log_file = log_file
+        if self.log_file:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
 
-# OpenRouter API configuration (set OPENROUTER_API_KEY env var if you have one)
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1")
-
-# Specific models as requested (without free tier to avoid rate limits)
-MODEL_NAME = os.getenv("MODEL_NAME", "deepseek/deepseek-v4.1-flash")
-PLANNER_MODEL = os.getenv("PLANNER_MODEL", "deepseek/deepseek-v4.1-flash")
-
-WORK_DIR = os.getenv("AGENT_WORK_DIR", os.getcwd())
-SESSION_FILE = f"{WORK_DIR}/session_log.txt"
-TOOL_SCRIPT = f"{WORK_DIR}/simple_robust_tools.py"
-
-
-def parse_and_repair_json(raw_response):
-    """Extract and repair JSON from raw model response. Tries multiple strategies."""
-    # Strategy 1: Try direct parse of entire response
-    try:
-        return json.loads(raw_response.strip())
-    except json.JSONDecodeError:
-        pass
-
-    # Strategy 2: Extract from markdown code block ```json ... ```
-    code_block = re.search(r"```(?:json)?\s*\n?(.*?)```", raw_response, re.DOTALL)
-    if code_block:
-        try:
-            return json.loads(code_block.group(1).strip())
-        except json.JSONDecodeError:
-            pass
-
-    # Strategy 3: Greedy regex extraction of outermost { }
-    match = re.search(r"\{.*\}", raw_response, re.DOTALL)
-    if match:
-        json_str = match.group(0)
-        try:
-            return json.loads(json_str)
-        except json.JSONDecodeError:
-            # Strategy 4: Repair and retry
+    def log(self, level: str, message: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] [{level}] {message}"
+        print(line, flush=True)
+        if self.log_file:
             try:
-                repaired = repair_json(json_str)
-                return json.loads(repaired)
+                with open(self.log_file, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
             except Exception:
                 pass
 
-    return {"error": "No valid JSON found in response."}
 
-
-def llm_docker(messages, model=MODEL_NAME, vendor=None, base_url=None, extra_args=None, retries=3):
-    """Send messages to LLM via OpenRouter API directly."""
-    # If vendor/base_url not provided, use OpenRouter defaults
-    if base_url is None:
-        base_url = OPENROUTER_URL
-    
-    headers = {"Content-Type": "application/json"}
-    if OPENROUTER_API_KEY:
-        headers["Authorization"] = f"Bearer {OPENROUTER_API_KEY}"
-
-    payload = {"model": model, "messages": messages}
-    if extra_args:
-        payload.update(extra_args)
-
-    last_error = None
-    for attempt in range(retries):
+def check_incoming_message(control_dir: Path, logger: SessionLogger) -> dict[str, Any] | None:
+    msg_path = control_dir / "INCOMING_MESSAGE.md"
+    if not msg_path.exists():
+        return None
+    try:
+        content = msg_path.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        return None
+    if not content:
+        return None
+    if content == "//_SIGKILL":
+        logger.log("SYSTEM", "SIGKILL signal received via INCOMING_MESSAGE.md. Exiting.")
         try:
-            resp = requests.post(
-                f"{base_url}/chat/completions",
-                json=payload,
-                headers=headers,
-                timeout=45
-            )
-            resp.raise_for_status()
-
-            raw = resp.text
-            data = parse_and_repair_json(raw)
-
-            if "choices" in data and data["choices"]:
-                choice = data["choices"][0]
-                content = choice.get("message", {}).get("content", "")
-            elif "message" in data:
-                content = data["message"].get("content", "")
-            else:
-                return {"error": f"Unexpected response shape: {data}"}
-
-            if not content.strip():
-                log_event("WARNING", f"Model {model} returned empty string")
-
-            try:
-                content_dict = json.loads(content)
-            except json.JSONDecodeError as e:
-                content_dict = {"raw": content + f" | JSON parse error: {e}"}
-
-            return content_dict
-
-        except requests.exceptions.Timeout as e:
-            last_error = f"Timeout (attempt {attempt + 1}/{retries}) for {model}"
-            log_event("WARNING", last_error)
-            if attempt < retries - 1:
-                wait = 1.5
-                time.sleep(wait)
-            continue
-        except requests.exceptions.HTTPError as http_err:
-            last_error = f"HTTP Error for {model}: {http_err}"
-            log_event("ERROR", last_error)
-            return {"error": last_error}
-        except Exception as e:
-            last_error = f"LLM Call Failed for {model}: {e}"
-            log_event("ERROR", last_error)
-            return {"error": last_error}
-
-    return {"error": f"LLM request for {model} failed after {retries} retries: {last_error}"}
-
-
-
-def quick_llm(msg, sysmsg="You are an assistant AI."):
-    messages = [
-        {"role": "system", "content": sysmsg},
-        {"role": "user", "content": msg},
-    ]
-    return llm_docker(messages)
-
-
-def log_raw_activity(label, content):
-    os.makedirs("raw_activity", exist_ok=True)
-    timestamp = int(time.time() * 1000)
-    filename = f"raw_activity/{timestamp}_{label}.txt"
-    with open(filename, "w", encoding="utf-8") as f:
-        f.write(str(content))
-
-
-# Distinct ANSI terminal colors for each agent event type
-COLORS = {
-    "SYSTEM": "\033[96m",       # Bright Cyan
-    "ERROR": "\033[91m",        # Bright Red
-    "WARNING": "\033[93m",      # Yellow
-    "USAGE": "\033[33m",        # Orange / Gold
-    "THOUGHT": "\033[95m",      # Bright Magenta / Purple
-    "TOOL_CALL": "\033[92m",    # Bright Green
-    "OBSERVATION": "\033[94m",  # Bright Blue
-    "AUDIT": "\033[92m",        # Bright Green
-    "AUDIT FAIL": "\033[91m",   # Bright Red
-}
-RESET = "\033[0m"
-
-
-def log_event(label, content):
-    timestamp = time.strftime('%H:%M:%S')
-    color = COLORS.get(label, RESET)
-    # Write clean structured entry to SESSION_FILE and colored entry to terminal
-    plain_entry = f"\n[{label}]({timestamp}): {content}\n"
-    color_entry = f"\n{color}[{label}]({timestamp}): {content}{RESET}\n"
-    print(color_entry)
-    os.makedirs(WORK_DIR, exist_ok=True)
-    with open(SESSION_FILE, "a", encoding="utf-8") as f:
-        f.write(plain_entry)
-
-
-def execute_tool_call(tool_name, args):
-    tstr = f"{tool_name}: {','.join(args)}"
-    log_event("TOOL_CALL", tstr)
-
-    try:
-        cmd = ["python3", TOOL_SCRIPT, str(tool_name)] + [str(a) for a in args]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-        return res.stdout if res.returncode == 0 else f"ERROR: {res.stderr}"
-    except subprocess.TimeoutExpired:
-        return f"TIMEOUT: {tool_name} exceeded 20s limit"
-    except Exception as e:
-        return f"SYSTEM_ERROR: {str(e)}"
-
-
-def _process_single_tool(call: dict, tool_trunc_size=4000, audit_fail_count=0):
-    """Process a single tool call. Returns (is_exit, observation_string, updated_audit_fail_count)."""
-    name = call.get("name")
-    args = call.get("arguments", [])
-
-    if not name:
-        return False, f"Tool Error – missing name: {json.dumps(call)}", audit_fail_count
-
-    if name.lower() in {"finish", "stop", "exit"}:
-        time.sleep(0.1)
-        status, audit = run_audit()
-
-        if audit_fail_count > 3:
-            return True, f"Agent failed audit {audit_fail_count} times. Exiting.", audit_fail_count
-        if status == "PASS":
-            log_event("SYSTEM", "Audit PASSED – finishing execution.")
-            return True, f"Signal received: {name}. Exiting.", audit_fail_count
-        else:
-            audit_fail_count += 1
-            audit_str = json.dumps(audit, ensure_ascii=False, indent=2)
-            log_event("AUDIT FAIL", f"Attempt {audit_fail_count}")
-            with open(f"{WORK_DIR}/INCOMING_MESSAGE.md", "w") as im:
-                im.write(f"Audit NOT PASS → {audit_str}")
-            return False, f"Finish called but audit NOT PASS ({status}).", audit_fail_count
-
-    log_raw_activity(f"TOOL_INPUT_{name}", args)
-    try:
-        result = execute_tool_call(name, args)
-        log_raw_activity(f"TOOL_OUTPUT_{name}", result)
-        if len(result) > tool_trunc_size:
-            half = tool_trunc_size // 2
-            result = (
-                result[:half]
-                + f"\n---{len(result) - tool_trunc_size} chars truncated---\n"
-                + result[-half:]
-            )
-        return False, f"Tool {name} Result: {result}", audit_fail_count
-    except Exception as exc:
-        err = f"Tool {name} raised: {exc}"
-        log_raw_activity(f"TOOL_ERROR_{name}", err)
-        return False, err, audit_fail_count
-
-
-def check_incoming_message():
-    interrupt_file = "INCOMING_MESSAGE.md"
-    if not os.path.exists(interrupt_file) or os.path.getsize(interrupt_file) == 0:
-        return False
-
-    try:
-        with open(interrupt_file, "r") as f:
-            interruption_content = f.read().strip()
-    except Exception as e:
-        log_event("ERROR", f"Failed to read interruption file: {e}")
-        return False
-
-    if interruption_content == "//_SIGKILL":
-        log_event("SYSTEM", "SIGKILL received. Exiting.")
+            msg_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         sys.exit(0)
-
-    if interruption_content == "//_AUDIT":
-        status, audit = run_audit()
-        audit_str = json.dumps(audit, ensure_ascii=False, indent=2)
-        if status == "PASS":
-            log_event("SYSTEM", "External audit PASSED.")
-        else:
-            log_event("SYSTEM", f"External audit NOT PASS ({status}).")
-            with open(f"{WORK_DIR}/INCOMING_MESSAGE.md", "w") as im:
-                im.write(f"Audit NOT PASS → {audit_str}")
-
+    if content == "//_PAUSE":
+        logger.log("SYSTEM", "PAUSE signal received. Waiting for INCOMING_MESSAGE.md to clear...")
+        while msg_path.exists():
+            try:
+                cur = msg_path.read_text(encoding="utf-8", errors="replace").strip()
+                if cur != "//_PAUSE":
+                    break
+            except Exception:
+                break
+            time.sleep(1.5)
+        return None
     try:
-        os.remove(interrupt_file)
-    except OSError as e:
-        log_event("ERROR", f"Failed to remove interrupt file: {e}")
-
-    if interruption_content and interruption_content not in ("//_SIGKILL", "//_AUDIT"):
-        log_event("SYSTEM", f"External Interruption: {interruption_content[:100]}...")
-        return {"role": "user", "content": f"<INCOMING_MESSAGE_INTERRUPTION : {interruption_content} >"}
-
-    return False
+        msg_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return {"content": content}
 
 
-def summarize_messages(messages, task_description):
-    """Ask the LLM to summarize conversation so far to compress context."""
-    conversation_text = "\n".join(
-        f"{m['role']}: {m.get('content', '')[:500]}" for m in messages[2:]  # skip system + Begin task
-    )
-    if len(conversation_text) > 50000:
-        conversation_text = conversation_text[-50000:]
+# ==========================================
+# LLM CLIENT (DEEPINFRA & OPENROUTER)
+# ==========================================
+def call_llm(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    cfg: dict[str, str],
+    max_tokens: int = 4096,
+    timeout: int = 120,
+    temperature: float = 0.2,
+) -> tuple[dict[str, Any], float]:
+    """Call OpenAI-compatible chat/completions endpoint with retry/backoff; returns (response_json, elapsed_ms)."""
+    api_key = cfg.get("api_key", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            f"Missing API key for provider '{cfg.get('provider')}'. "
+            "Add it to ~/.netrc (api.deepinfra.com or openrouter.ai) or config.env."
+        )
 
-    summary_prompt = f"""Summarize the following agent execution log in 3-5 sentences. 
-Focus on: what has been done, what succeeded, what failed, what files were created.
-Keep it concise - this will be injected back into the agent's context.
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if cfg.get("provider") == "openrouter":
+        headers["HTTP-Referer"] = "https://github.com/TeaCult/Minik-Ajan"
+        headers["X-Title"] = "Minik-Ajan v3"
 
-TASK: {task_description}
+    payload: dict[str, Any] = {
+        "model": cfg["model"],
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
 
-LOG:
-{conversation_text}"""
+    last_err = ""
+    for attempt in range(3):
+        t0 = time.perf_counter()
+        try:
+            resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if resp.status_code == 200:
+                return resp.json(), elapsed_ms
+            if resp.status_code in (401, 403):
+                raise RuntimeError(f"Auth error HTTP {resp.status_code} from {cfg['provider']}: {resp.text[:240]}")
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise RuntimeError(f"LLM API HTTP {resp.status_code}: {resp.text[:300]}")
+        except requests.RequestException as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            time.sleep(1.5 * (2**attempt))
 
-    result = quick_llm(summary_prompt, sysmsg="You are a concise summarizer.")
-    if isinstance(result, dict) and "raw" in result:
-        return result["raw"]
-    elif isinstance(result, dict) and "error" in result:
-        return f"Previous steps completed. Context was truncated due to size limits."
-    return str(result)
+    raise RuntimeError(f"LLM call failed after 3 attempts: {last_err}")
 
 
-def run_ReAct_loop(task_description, agent):
-    loop_uuid = uuid.uuid4()
-    total_chars_in = 0
-    total_chars_out = 0
-
-    TASK_MEMORY = [task_description]
-    PERSONALITY = agent["personality"]
-    max_context_size = agent["workmem"]
-    tool_trunc_size = agent["toolmem"]
-    max_steps = agent["maxloops"]
-    audit_fail_count = 0
-
-    log_event("SYSTEM", f"--> MODEL: {MODEL_NAME} | PLANNER_MODEL: {PLANNER_MODEL}")
-
-    def add_task_memory(memory):
-        with open("TASK_MEMORY.md", "a") as file:
-            file.write(memory + "\n")
-        TASK_MEMORY.append(f"{memory}:loop_uuid:{loop_uuid}")
-
-    #### PLANNING PHASE (Fast-path by default; set ENABLE_DAG_PLANNER=1 for recursive DAG) ##########
-    if os.getenv("ENABLE_DAG_PLANNER", "0") == "1":
-        planning_requirement = str(
-            quick_llm(
-                f"If the task is quick response easy small and non complex return ___SIMPLE_TASK___ as your response, otherwise for long complex tasks return ___REQUIRES_PLANNING___\n\nTASK: {task_description}"
+def _extract_fallback_tool_calls(content: str) -> list[dict[str, Any]]:
+    """Fallback parser if a model emits raw JSON tool calls in text instead of native tool_calls."""
+    if not content or "{" not in content:
+        return []
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", content, flags=re.S)
+    candidates = blocks if blocks else [content.strip()]
+    parsed_calls: list[dict[str, Any]] = []
+    for raw in candidates:
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("tool"), str):
+            args = obj.get("args", obj.get("arguments", {}))
+            if not isinstance(args, (dict, list)):
+                args = {}
+            parsed_calls.append(
+                {
+                    "id": f"fallback_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {"name": obj["tool"], "arguments": json.dumps(args)},
+                }
             )
+    return parsed_calls
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any] | list[Any]:
+    if isinstance(raw_args, (dict, list)):
+        return raw_args
+    if not isinstance(raw_args, str) or not raw_args.strip():
+        return {}
+    try:
+        val = json.loads(raw_args)
+        return val if isinstance(val, (dict, list)) else {}
+    except Exception:
+        # Lightweight recovery for trailing commas or single stray wrapper
+        cleaned = re.sub(r",\s*([}\]])", r"\1", raw_args.strip())
+        try:
+            val = json.loads(cleaned)
+            return val if isinstance(val, (dict, list)) else {}
+        except Exception:
+            return {"_raw_parse_error": raw_args[:300]}
+
+
+# ==========================================
+# MECHANICAL VERIFICATION GATE
+# ==========================================
+def verify_before_finish(runtime: ToolRuntime, workspace_mode: bool) -> tuple[bool, str, list[str]]:
+    """
+    Mechanically verify modified Python files with `py_compile` before accepting finish(status='completed').
+    Returns (passed, detail_message, compiled_files).
+    """
+    compiled: list[str] = []
+    failures: list[str] = []
+    for rel in list(runtime.modified_files):
+        if not rel.endswith(".py"):
+            continue
+        full = (runtime.workspace_dir / rel).resolve()
+        if not full.exists():
+            continue
+        res = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(full)],
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
-    else:
-        planning_requirement = "___SIMPLE_TASK___"
+        if res.returncode == 0:
+            compiled.append(rel)
+        else:
+            err = (res.stderr or res.stdout or "syntax error").strip()
+            failures.append(f"{rel}: {err}")
 
-    if "___SIMPLE_TASK___" in planning_requirement:
-        processed_task = task_description
-        log_event("SYSTEM", "Task is designated as SIMPLE_TASK")
-    elif "___REQUIRES_PLANNING___" in planning_requirement:
-        log_event("SYSTEM", "Task is designated as COMPLEX_TASK")
-        planned_task = execute_recursive_planner(task_description)
-        processed_task = (
-            "Make sure you create and use **Requested** and **Exports** given by planner. Here is the planned Task: "
-            + str(planned_task)
+    if failures:
+        return False, "Mechanical py_compile verification FAILED:\n" + "\n".join(failures), compiled
+    note = f"py_compile OK ({len(compiled)} file(s))" if compiled else "no modified .py files to compile"
+    return True, note, compiled
+
+
+# ==========================================
+# CONTEXT COMPACTION (SKILL-PINNING SAFE)
+# ==========================================
+def _messages_char_len(messages: list[dict[str, Any]]) -> int:
+    return sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages)
+
+
+def compact_messages(
+    messages: list[dict[str, Any]],
+    runtime: ToolRuntime,
+    keep_recent: int = 8,
+) -> list[dict[str, Any]]:
+    """
+    Compact older middle turns while preserving:
+      - system prompt (index 0)
+      - original user task (index 1)
+      - pinned loaded SKILL.md playbooks
+      - recent tail without splitting assistant(tool_calls) from its tool responses
+    """
+    if len(messages) <= keep_recent + 3:
+        return messages
+
+    # Find a safe cut index that does NOT land on a role=='tool' message
+    cut = max(2, len(messages) - keep_recent)
+    while cut < len(messages) and messages[cut].get("role") == "tool":
+        cut += 1
+    if cut >= len(messages) - 1:
+        return messages
+
+    dropped = messages[2:cut]
+    brief_lines: list[str] = []
+    for m in dropped:
+        role = m.get("role", "")
+        if role == "assistant" and m.get("tool_calls"):
+            names = [tc.get("function", {}).get("name", "?") for tc in m["tool_calls"]]
+            brief_lines.append(f"- assistant called: {', '.join(names)}")
+        elif role == "tool":
+            txt = str(m.get("content", "")).splitlines()[0:2]
+            preview = " ".join(txt)[:140]
+            brief_lines.append(f"  -> tool[{m.get('name', '?')}]: {preview}")
+        elif role in ("user", "assistant") and m.get("content"):
+            brief_lines.append(f"- {role}: {str(m['content'])[:140]}")
+
+    compacted_note = (
+        "[COMPACTED EARLIER STEPS]\n"
+        + "\n".join(brief_lines[-24:])
+        + (f"\nModified files so far: {runtime.modified_files}" if runtime.modified_files else "")
+    )
+    new_msgs = [messages[0], messages[1]]
+    pinned_block = runtime.skills.format_pinned_for_prompt()
+    if pinned_block:
+        new_msgs.append({"role": "system", "content": pinned_block})
+    new_msgs.append({"role": "system", "content": compacted_note})
+    new_msgs.extend(messages[cut:])
+    return new_msgs
+
+
+# ==========================================
+# CORE AGENT LOOP
+# ==========================================
+def run_agent_loop(
+    task: str,
+    work_dir: Path,
+    cfg: dict[str, str],
+    workspace_mode: bool = False,
+    max_steps: int = 25,
+    workmem_chars: int = 96_000,
+    max_tool_chars: int = 14_000,
+    log_dir: Path | None = None,
+    extra_skill_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    t_start = time.perf_counter()
+    loop_uuid = uuid.uuid4().hex[:8]
+    effective_log_dir = log_dir or (None if workspace_mode else work_dir)
+    logger = SessionLogger(effective_log_dir / "session_log.txt" if effective_log_dir else None)
+
+    runtime = ToolRuntime(workspace_dir=work_dir, extra_skill_dirs=extra_skill_dirs)
+    lang = detect_language(task)
+    base_prompt = SYSTEM_PROMPT_TR if lang == "tr" else SYSTEM_PROMPT_EN
+
+    skill_index = runtime.skills.format_index_for_prompt()
+    mode_note = (
+        f"Workspace directory: {runtime.workspace_dir}\n"
+        + (
+            "Mode: Direct workspace editing. Do NOT create extra REPORT.md or PAYLOAD.zip files unless asked."
+            if workspace_mode
+            else "Mode: Sandbox run. Produce all requested deliverables inside the workspace."
         )
-        with open("TASK_PLAN.md", "w") as TP:
-            TP.write(str(planned_task))
-    else:
-        processed_task = task_description
-        log_event("SYSTEM", "Task type undetermined, defaulting to SIMPLE_TASK")
+    )
+    system_content = f"{base_prompt}\n{mode_note}\n\n{skill_index}"
 
-    with open("task.md", "w") as TP:
-        TP.write(task_description)
-
-    #### FIRST MESSAGES ####
-    messages = [
-        {"role": "system", "content": PERSONALITY + processed_task},
-        {"role": "user", "content": "Begin task."},
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": task},
     ]
 
-    exit_signal = False
-    consecutive_errors = 0
-    max_consecutive_errors = 5
+    logger.log(
+        "SYSTEM",
+        f"Minik-Ajan v3 started | run={loop_uuid} | provider={cfg['provider']} | model={cfg['model']} "
+        f"| lang={lang.upper()} | workspace={runtime.workspace_dir}",
+    )
 
-    for step in range(max_steps):
-        if step > 0 and step % 3 == 0:
-            messages.append({"role": "user", "content": "Remember to update TASK_PROGRESS.md"})
+    usage_totals: dict[str, Any] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "llm_calls": 0,
+        "llm_time_ms": 0.0,
+        "tool_calls": 0,
+        "failed_tool_calls": 0,
+        "tool_time_ms": 0.0,
+        "compactions": 0,
+    }
+    tool_trace: list[dict[str, Any]] = []
+    recent_sigs: list[str] = []
+    verify_rejections = 0
+    final_status = "max_steps_reached"
+    final_summary = "Reached maximum step limit without calling finish."
+    verified_py_files: list[str] = []
+    pinned_injected_count = 0
 
-        inc_message = check_incoming_message()
-        if inc_message:
-            messages.append(inc_message)
+    for step in range(1, max_steps + 1):
+        if not workspace_mode:
+            inc = check_incoming_message(work_dir, logger)
+            if inc:
+                logger.log("USER", f"Injected mid-run message: {inc['content'][:160]}")
+                messages.append({"role": "user", "content": inc["content"]})
 
-        log_event("SYSTEM", f"--- ReAct Loop {step + 1}/{max_steps} ---")
-        log_raw_activity("LLM_INPUT", messages)
+        # Keep newly loaded skills pinned as a dedicated system note even before compaction
+        if len(runtime.skills.pinned) > pinned_injected_count:
+            pinned_injected_count = len(runtime.skills.pinned)
+            pinned_text = runtime.skills.format_pinned_for_prompt()
+            if pinned_text:
+                messages.append({"role": "system", "content": pinned_text})
 
-        response_json = llm_docker(messages)
+        if _messages_char_len(messages) > workmem_chars:
+            before = len(messages)
+            messages = compact_messages(messages, runtime)
+            if len(messages) < before:
+                usage_totals["compactions"] += 1
+                logger.log("SYSTEM", f"Compacted context: {before} -> {len(messages)} messages.")
 
-        msg_chars = sum(len(str(m.get("content", ""))) for m in messages)
-        resp_chars = len(str(response_json))
-        total_chars_in += msg_chars
-        total_chars_out += resp_chars
-        log_event("USAGE", f"Step chars: in={msg_chars} out={resp_chars} | Total: in={total_chars_in} out={total_chars_out}")
+        if step == max_steps - 1:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "SYSTEM: You are on your final step. Verify and call `finish` now.",
+                }
+            )
 
-        log_raw_activity("LLM_OUTPUT", response_json)
-
-        if not response_json:
+        try:
+            resp, llm_ms = call_llm(messages, ALL_TOOL_SCHEMAS, cfg)
+        except Exception as exc:
+            logger.log("ERROR", f"Step {step} LLM failure: {exc}")
+            final_status = "error"
+            final_summary = str(exc)
             break
 
-        if "error" in response_json:
-            consecutive_errors += 1
-            log_event("ERROR", f"LLM error ({consecutive_errors}/{max_consecutive_errors}): {response_json['error']}")
-            if consecutive_errors >= max_consecutive_errors:
-                log_event("SYSTEM", f"Too many consecutive errors ({consecutive_errors}). Stopping loop.")
-                break
-            error_msg = f"System Error: {response_json['error']}. Please output VALID JSON ONLY containing 'thought' 'tool_calls' 'before' 'critical' sections."
-            messages.append({"role": "user", "content": error_msg})
+        usage_totals["llm_calls"] += 1
+        usage_totals["llm_time_ms"] += llm_ms
+        u = resp.get("usage") or {}
+        usage_totals["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+        usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
+        usage_totals["total_tokens"] += int(u.get("total_tokens") or 0)
+        if u.get("estimated_cost") is not None:
+            usage_totals["estimated_cost_usd"] += float(u["estimated_cost"])
+        elif u.get("cost") is not None:
+            usage_totals["estimated_cost_usd"] += float(u["cost"])
+
+        choices = resp.get("choices") or []
+        if not choices:
+            logger.log("ERROR", f"Step {step}: Empty choices in LLM response.")
+            final_status = "error"
+            final_summary = "Empty choices returned by LLM."
+            break
+
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls and content:
+            tool_calls = _extract_fallback_tool_calls(content)
+
+        if DEBUG_FLOW and msg.get("reasoning_content"):
+            logger.log("REASONING", str(msg["reasoning_content"])[:220].replace("\n", " "))
+
+        # Store clean OpenAI-compliant assistant message (omit reasoning_content)
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+        if tool_calls:
+            assistant_msg["tool_calls"] = tool_calls
+        messages.append(assistant_msg)
+
+        if not tool_calls:
+            logger.log("ASSISTANT", f"Step {step} (no tool call, {llm_ms:.0f}ms): {content[:240]}")
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "SYSTEM: Either call a tool to continue work or call `finish(status, summary)` to conclude.",
+                }
+            )
             continue
 
-        consecutive_errors = 0
+        finished = False
+        for tc in tool_calls:
+            fn_obj = tc.get("function") or {}
+            name = str(fn_obj.get("name", "")).strip()
+            call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+            args = _parse_tool_args(fn_obj.get("arguments", "{}"))
 
-        log_event("THOUGHT", response_json.get("thought", str(response_json)))
-        messages.append({"role": "assistant", "content": json.dumps(response_json)})
+            if name == "finish":
+                req_status = str(args.get("status", "completed") if isinstance(args, dict) else "completed").lower()
+                req_summary = str(args.get("summary", "") if isinstance(args, dict) else "").strip()
 
-        before = response_json.get("before", None)
-        if before:
-            add_task_memory(before)
-
-        critical = response_json.get("critical", None)
-        if critical:
-            add_task_memory(critical)
-
-        try:
-            memories = response_json.get("memories", None)
-            if memories:
-                for memory in memories:
-                    memory["loop-uuid"] = loop_uuid
-                    with open("GLOBAL_MEMORY.md", "a") as f:
-                        f.write(str(memory) + "\n")
-        except Exception as e:
-            log_event("WARNING", f"Failed to save memories: {e}")
-
-        is_impossible = response_json.get("is_impossible", False)
-        if is_impossible is True or str(is_impossible).lower() == "true":
-            log_event("SYSTEM", "Task deemed impossible. Exiting.")
-            return TASK_MEMORY, messages, loop_uuid
-
-        tool_calls = response_json.get("tool_calls", [])
-        observations = []
-
-        if tool_calls:
-            for tool_call in tool_calls:
-                try:
-                    tstr = f' <!-- TOOL_CALL: {tool_call["name"]} , {str(tool_call["arguments"])[:150]} -->'
-                    add_task_memory(tstr)
-                except Exception as e:
-                    log_event("WARNING", f"Failed to log tool call: {e}")
-
-            max_workers = min(len(tool_calls), 10)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                func = partial(_process_single_tool, tool_trunc_size=tool_trunc_size, audit_fail_count=audit_fail_count)
-                results = executor.map(func, tool_calls)
-
-                for is_exit, obs_str, updated_count in results:
-                    observations.append(obs_str)
-                    audit_fail_count = updated_count
-                    if is_exit:
-                        exit_signal = True
-
-        combined_obs = "\n".join(observations)
-        if combined_obs:
-            log_event("OBSERVATION", combined_obs[:4000])
-            messages.append(
-                {
-                    "role": "user",
-                    "content": combined_obs + f"--- ReAct Loop {step + 1}/{max_steps} ---",
-                }
-            )
-
-        if exit_signal:
-            log_event("SYSTEM", "Agent claims task finalized successfully.")
-            return TASK_MEMORY, messages, loop_uuid
-
-        current_chars = sum(len(str(m.get("content", ""))) for m in messages)
-
-        if current_chars > max_context_size:
-            log_event("SYSTEM", f"Context limit reached ({current_chars}/{max_context_size}). Summarizing...")
-            add_task_memory(f"Context truncated at step {step}. Chars: {total_chars_in}/{total_chars_out}")
-
-            summary = summarize_messages(messages, task_description)
-            summary_msg = {
-                "role": "user",
-                "content": f"[CONTEXT SUMMARY after {step} steps]\n{summary}\n\nRelevant task memory:\n" + "\n".join(
-                    r for r in TASK_MEMORY if "<!-- TOOL_CALL:" not in r
-                )[-3000:],
-            }
-            messages = messages[:2] + [summary_msg] + messages[-2:]
-
-        if max_steps - step <= 3:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": "IMPORTANT: YOU ARE OUT OF TIME and ReAct Loops! Show best effort to conclude this task with final products ASAP.",
-                }
-            )
-
-        if step % 5 == 0 and step != 0:
-            rep_resp = check_repetition(str(TASK_MEMORY))
-            if isinstance(rep_resp, dict):
-                try:
-                    if rep_resp.get("is_repeating") == "True":
-                        log_event("SYSTEM", "Repetition detected.")
+                if req_status == "completed":
+                    ok_v, v_note, verified_py_files = verify_before_finish(runtime, workspace_mode)
+                    if not ok_v and verify_rejections < 2:
+                        verify_rejections += 1
+                        logger.log("VERIFY", f"Rejected finish (attempt {verify_rejections}): {v_note}")
                         messages.append(
-                            {"role": "user", "content": "SYSTEM detected that you are repeating yourself."}
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": "finish",
+                                "content": f"ERROR: Cannot complete yet. {v_note}\nFix the issue and re-verify before calling finish.",
+                            }
                         )
-                except Exception as e:
-                    log_event("WARNING", f"Repetition check error: {e}")
+                        usage_totals["failed_tool_calls"] += 1
+                        continue
+                    logger.log("VERIFY", f"Mechanical gate passed: {v_note}")
 
-    if not exit_signal:
-        log_event("SYSTEM", "Agent stopped: Reached MAX ReAct Loop limit.")
-        log_event("USAGE", f"Total chars: in={total_chars_in} out={total_chars_out}")
+                final_status = req_status if req_status in ("completed", "failed", "blocked") else "completed"
+                final_summary = req_summary or content or "Task concluded."
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": "finish",
+                        "content": f"Accepted finish(status={final_status}).",
+                    }
+                )
+                logger.log("FINISH", f"status={final_status} | {final_summary[:300]}")
+                finished = True
+                break
 
-    return TASK_MEMORY, messages, loop_uuid
+            # Deterministic repetition guard (zero extra LLM cost)
+            sig = hashlib.sha1(f"{name}:{json.dumps(args, sort_keys=True, default=str)}".encode()).hexdigest()[:12]
+            recent_sigs.append(sig)
+            if len(recent_sigs) >= 3 and recent_sigs[-1] == recent_sigs[-2] == recent_sigs[-3]:
+                out_str = (
+                    f"ERROR: Repeated identical call to '{name}' 3 times in a row. "
+                    "Change your approach, inspect a different location, or call finish(status='blocked')."
+                )
+                elapsed_ms = 0.0
+                usage_totals["failed_tool_calls"] += 1
+            elif isinstance(args, dict) and "_raw_parse_error" in args:
+                out_str = f"ERROR: Malformed JSON arguments for '{name}': {args['_raw_parse_error']}"
+                elapsed_ms = 0.0
+                usage_totals["failed_tool_calls"] += 1
+            else:
+                out_str, elapsed_ms = runtime.dispatch(name, args)
+                if out_str.startswith("ERROR:"):
+                    usage_totals["failed_tool_calls"] += 1
 
+            usage_totals["tool_calls"] += 1
+            usage_totals["tool_time_ms"] += elapsed_ms
+            tool_trace.append(
+                {
+                    "step": step,
+                    "tool": name,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "error": out_str.startswith("ERROR:"),
+                    "out_chars": len(out_str),
+                }
+            )
+            logger.log(
+                "TOOL",
+                f"Step {step} | {name}({json.dumps(args, ensure_ascii=False, default=str)[:120]}) "
+                f"-> {len(out_str)}c in {elapsed_ms:.1f}ms"
+                + (" [ERR]" if out_str.startswith("ERROR:") else ""),
+            )
 
-def create_agent(personality, toolmem=4000 * 4, workmem=24000 * 4, maxloops=100, skills="", tools=""):
-    return {
-        "personality": personality,
-        "skills": skills,
-        "tools": tools,
-        "toolmem": toolmem,
-        "workmem": workmem,
-        "maxloops": maxloops,
+            if len(out_str) > max_tool_chars:
+                out_str = (
+                    out_str[:max_tool_chars]
+                    + f"\n... [TRUNCATED {len(out_str) - max_tool_chars} chars; use read_range or grep_search for precision]"
+                )
+
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": out_str,
+                }
+            )
+
+        if finished:
+            break
+
+    wall_s = round(time.perf_counter() - t_start, 2)
+    usage_totals["wall_time_s"] = wall_s
+    usage_totals["llm_time_ms"] = round(usage_totals["llm_time_ms"], 1)
+    usage_totals["tool_time_ms"] = round(usage_totals["tool_time_ms"], 1)
+    usage_totals["estimated_cost_usd"] = round(usage_totals["estimated_cost_usd"], 6)
+    usage_totals["redactions_count"] = runtime.redactions_count
+
+    if not workspace_mode and final_summary and not (work_dir / "REPORT.md").exists():
+        try:
+            (work_dir / "REPORT.md").write_text(f"# Report ({final_status})\n\n{final_summary}\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    result = {
+        "run_id": loop_uuid,
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "status": final_status,
+        "summary": final_summary,
+        "modified_files": runtime.modified_files,
+        "verified_py_files": verified_py_files,
+        "loaded_skills": list(runtime.skills.pinned.keys()),
+        "metrics": usage_totals,
+        "tool_trace": tool_trace,
     }
+
+    logger.log(
+        "USAGE",
+        f"status={final_status} | wall={wall_s}s | llm_calls={usage_totals['llm_calls']} "
+        f"| tools={usage_totals['tool_calls']} (err={usage_totals['failed_tool_calls']}) "
+        f"| tokens={usage_totals['total_tokens']} (in={usage_totals['prompt_tokens']}, out={usage_totals['completion_tokens']}) "
+        f"| cost=${usage_totals['estimated_cost_usd']:.6f} | redactions={runtime.redactions_count}",
+    )
+
+    if effective_log_dir:
+        try:
+            (effective_log_dir / "run_metrics.json").write_text(
+                json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    return result
+
+
+# ==========================================
+# CLI ENTRYPOINT (LEGACY + WORKSPACE MODE)
+# ==========================================
+def _archive_sandbox_outputs(work_dir: Path, loop_uuid: str) -> None:
+    try:
+        (work_dir / "INCOMING_MESSAGE.md").unlink(missing_ok=True)
+        for filename in ("REPORT.md", "TASK_PLAN.md", "TASK_MEMORY.md", "PAYLOAD.zip", "task.md"):
+            fp = work_dir / filename
+            if fp.exists():
+                shutil.move(str(fp), str(work_dir / f"{fp.stem}.{loop_uuid}{fp.suffix}"))
+    except Exception as exc:
+        print(f"Archive warning: {exc}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Minik-Ajan v3 Autonomous Agent Engine")
+    parser.add_argument("--workspace", help="Edit an existing directory/repo directly without sandbox clutter.")
+    parser.add_argument("--task", help="Task prompt string (overrides task.md).")
+    parser.add_argument("--task-file", help="Path to task file (defaults to task.md in CWD).")
+    parser.add_argument("--provider", default="", help="Override LLM provider: deepinfra or openrouter.")
+    parser.add_argument("--model", default="", help="Override model slug.")
+    parser.add_argument("--max-steps", type=int, default=int(os.getenv("MAX_STEPS", "25")))
+    parser.add_argument("--log-dir", default="", help="Optional directory for session_log.txt and run_metrics.json.")
+    parser.add_argument("--json-out", default="", help="Optional path to write full structured JSON result.")
+    parser.add_argument("--skill-dir", action="append", default=[], help="Extra SKILL.md directory to scan.")
+    parser.add_argument("--once", action="store_true", help="Exit after one task instead of watching INCOMING_MESSAGE.md.")
+    args = parser.parse_args()
+
+    cfg = resolve_llm_provider(provider_override=args.provider, model_override=args.model)
+    extra_skills = [Path(d).expanduser().resolve() for d in args.skill_dir]
+
+    workspace_mode = bool(args.workspace)
+    work_dir = Path(args.workspace or os.getenv("AGENT_WORK_DIR", os.getcwd())).expanduser().resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else None
+
+    if args.task:
+        task = args.task
+    else:
+        tf = Path(args.task_file) if args.task_file else (work_dir / "task.md")
+        if not tf.exists():
+            print(f"ERROR: Task file '{tf}' not found and --task not supplied.", file=sys.stderr)
+            sys.exit(1)
+        task = tf.read_text(encoding="utf-8")
+
+    result = run_agent_loop(
+        task=task,
+        work_dir=work_dir,
+        cfg=cfg,
+        workspace_mode=workspace_mode,
+        max_steps=args.max_steps,
+        log_dir=log_dir,
+        extra_skill_dirs=extra_skills,
+    )
+
+    if args.json_out:
+        out_p = Path(args.json_out).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if workspace_mode or args.once or os.getenv("AGENT_RUN_ONCE", "1") == "1":
+        sys.exit(0 if result["status"] in ("completed", "failed", "blocked") else 1)
+
+    # Legacy daemon loop (used by orchestrator/server interactive sessions)
+    _archive_sandbox_outputs(work_dir, result["run_id"])
+    logger = SessionLogger(work_dir / "session_log.txt")
+    while True:
+        time.sleep(1.0)
+        inc = check_incoming_message(work_dir, logger)
+        if inc:
+            result = run_agent_loop(
+                task=inc["content"],
+                work_dir=work_dir,
+                cfg=cfg,
+                workspace_mode=False,
+                max_steps=args.max_steps,
+                log_dir=log_dir,
+                extra_skill_dirs=extra_skills,
+            )
+            _archive_sandbox_outputs(work_dir, result["run_id"])
 
 
 if __name__ == "__main__":
-    os.makedirs(WORK_DIR, exist_ok=True)
-    try:
-        with open("task.md", "r") as f:
-            task = f.read()
-    except FileNotFoundError:
-        print("ERROR: 'task.md' not found in the current working directory.")
-        sys.exit(1)
-
-    def rename_files(loop_uuid):
-        try:
-            if os.path.exists("INCOMING_MESSAGE.md"):
-                os.remove("INCOMING_MESSAGE.md")
-            for filename in ["REPORT.md", "TASK_PLAN.md", "TASK_MEMORY.md", "PAYLOAD.zip", "session_log.txt", "task.md"]:
-                if os.path.exists(filename):
-                    stem = Path(filename).stem
-                    suffix = Path(filename).suffix
-                    shutil.move(filename, f"{stem}.{loop_uuid}{suffix}")
-        except Exception as e:
-            print(f"Error renaming files: {e}")
-
-    detected_lang = detect_language(task)
-    active_prompt = IT_TASK_PROMPT_TR if detected_lang == "tr" else IT_TASK_PROMPT
-    log_event("SYSTEM", f"Language auto-detected / Dil algılandı: {detected_lang.upper()}")
-
-    doer = create_agent(active_prompt, toolmem=2000 * 4, workmem=12000 * 4)
-    researcher = create_agent(active_prompt, toolmem=5000 * 4, workmem=96000 * 4)
-
-    job_type = "___RESEARCHER___" if len(task) > 120 or any(w in task.lower() for w in ("research", "news", "search", "analyze", "araştır", "haber", "analiz")) else "___DOER___"
-
-    print(job_type)
-    agent = doer
-    agent_type = "___DOER___"
-
-    if "___RESEARCHER___" in job_type:
-        agent = researcher
-        agent_type = "___RESEARCHER___"
-    log_event("SYSTEM", f"Agent type designated as: {agent_type}")
-
-    TASK_MEMORY, messages, loop_uuid = run_ReAct_loop(task, agent=agent)
-
-    rename_files(loop_uuid)
-
-    if "--once" in sys.argv or os.getenv("AGENT_RUN_ONCE", "1") == "1":
-        sys.exit(0)
-    while True:
-        time.sleep(1)
-        inc_msg = check_incoming_message()
-
-        if inc_msg:
-            new_task = inc_msg["content"]
-            log_event("SYSTEM", f"New task received: {new_task[:100]}...")
-            rename_files(loop_uuid)
-
-            job_type = str(
-                quick_llm(
-                    f"If the task is quick response small input output looks like System Admin - IT assistant job return ___DOER___ as response , \
-                if it is long research job with a lot of reading return ___RESEARCHER___ as response. TASK: {task}"
-                )
-            )
-
-            agent = doer
-            agent_type = "___DOER___"
-            if "___RESEARCHER___" in job_type:
-                agent = researcher
-                agent_type = "___RESEARCHER___"
-            log_event("SYSTEM", f"Agent type designated as: {agent_type}")
-
-            TASK_MEMORY, messages, loop_uuid = run_ReAct_loop(new_task, agent=agent)
-            rename_files(loop_uuid)
+    main()

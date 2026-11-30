@@ -25,20 +25,88 @@ except ImportError:
 # ==========================================
 # ENV & ~/.netrc CREDENTIAL RESOLUTION (v3.0)
 # ==========================================
-def get_openrouter_api_key_from_netrc() -> str:
-    """Resolve OpenRouter API key from ~/.netrc (openrouter.ai / openrouter). Never prints secret."""
+def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
+    """Resolve an API key from ~/.netrc for any matching host. Never prints secrets."""
     netrc_path = Path.home() / ".netrc"
     if not netrc_path.exists():
         return ""
     try:
         parsed = netrc.netrc(str(netrc_path))
-        for host in ("openrouter.ai", "openrouter", "api.openrouter.ai"):
+        for host in hosts:
             auth = parsed.authenticators(host)
             if auth and auth[2]:
                 return auth[2].strip()
     except Exception:
         return ""
     return ""
+
+
+def get_openrouter_api_key_from_netrc() -> str:
+    return get_api_key_from_netrc(("openrouter.ai", "openrouter", "api.openrouter.ai"))
+
+
+def get_deepinfra_api_key_from_netrc() -> str:
+    return get_api_key_from_netrc(("api.deepinfra.com", "deepinfra.com", "deepinfra"))
+
+
+def resolve_llm_provider(provider_override: str = "", model_override: str = "") -> dict[str, str]:
+    """Select active OpenAI-compatible provider (DeepInfra or OpenRouter) without exposing secrets."""
+    prov = (provider_override or os.getenv("LLM_PROVIDER", "")).strip().lower()
+    model = (model_override or os.getenv("MODEL_NAME", "")).strip()
+    di_key = os.getenv("DEEPINFRA_API_KEY", "").strip() or get_deepinfra_api_key_from_netrc()
+    or_key = os.getenv("OPENROUTER_API_KEY", "").strip() or get_openrouter_api_key_from_netrc()
+
+    if not prov:
+        if di_key and (not or_key or model.startswith("deepseek-ai/")):
+            prov = "deepinfra"
+        elif or_key:
+            prov = "openrouter"
+        else:
+            prov = "deepinfra"
+
+    if prov == "deepinfra":
+        base = os.getenv("DEEPINFRA_URL", "https://api.deepinfra.com/v1/openai").rstrip("/")
+        return {
+            "provider": "deepinfra",
+            "url": f"{base}/chat/completions" if not base.endswith("/chat/completions") else base,
+            "api_key": di_key,
+            "model": model or "deepseek-ai/DeepSeek-V4.1-Flash",
+        }
+    base = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1").rstrip("/")
+    return {
+        "provider": "openrouter",
+        "url": f"{base}/chat/completions" if not base.endswith("/chat/completions") else base,
+        "api_key": or_key,
+        "model": model or "@preset/deepseek-flash-fast",
+    }
+
+
+# Outbound secret redaction: scrubs provider tokens before tool output ever enters an LLM prompt.
+SECRET_PATTERNS = [
+    re.compile(r"sk-or-v1-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"),
+    re.compile(r"ATATT3x[A-Za-z0-9_=-]{20,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"fw_[A-Za-z0-9_-]{20,}"),
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"tskey-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"pdl_live_apikey_[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?i)(?<=\bpassword\s)\S{12,}"),
+]
+
+
+def redact_secrets(text: str) -> tuple[str, int]:
+    """Replace recognized API keys/tokens with [REDACTED_SECRET]; returns (scrubbed_text, hit_count)."""
+    if not text or os.getenv("REDACT_SECRETS", "1") == "0":
+        return text, 0
+    hits = 0
+    scrubbed = text
+    for pat in SECRET_PATTERNS:
+        scrubbed, n = pat.subn("[REDACTED_SECRET]", scrubbed)
+        hits += n
+    return scrubbed, hits
 
 
 def load_dotenv_simple():
@@ -60,10 +128,14 @@ def load_dotenv_simple():
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
             break
 
+    if not os.getenv("DEEPINFRA_API_KEY", "").strip():
+        di_key = get_deepinfra_api_key_from_netrc()
+        if di_key:
+            os.environ["DEEPINFRA_API_KEY"] = di_key
     if not os.getenv("OPENROUTER_API_KEY", "").strip():
-        key = get_openrouter_api_key_from_netrc()
-        if key:
-            os.environ["OPENROUTER_API_KEY"] = key
+        or_key = get_openrouter_api_key_from_netrc()
+        if or_key:
+            os.environ["OPENROUTER_API_KEY"] = or_key
 
 
 load_dotenv_simple()
@@ -337,6 +409,7 @@ class ToolRuntime:
         )
         self.read_hashes: dict[str, str] = {}
         self.modified_files: list[str] = []
+        self.redactions_count: int = 0
         self.tool_stats: list[dict[str, Any]] = []
         self.skills = SkillRegistry(self.workspace_dir, extra_dirs=extra_skill_dirs)
 
@@ -373,8 +446,11 @@ class ToolRuntime:
             out_str = f"ERROR: Invalid arguments for '{name}': {te}"
         except Exception as exc:
             out_str = f"ERROR: Tool '{name}' raised {type(exc).__name__}: {exc}"
+        out_str, red_hits = redact_secrets(out_str)
+        if red_hits:
+            self.redactions_count += red_hits
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.tool_stats.append({"tool": name, "elapsed_ms": round(elapsed_ms, 1)})
+        self.tool_stats.append({"tool": name, "elapsed_ms": round(elapsed_ms, 1), "redactions": red_hits})
         return out_str, elapsed_ms
 
     # ---- Navigation & Interval Reading (Antigravity / OpenCode style) ----
