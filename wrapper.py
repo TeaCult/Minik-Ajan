@@ -186,8 +186,8 @@ def call_llm(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     cfg: dict[str, str],
-    max_tokens: int = 4096,
-    timeout: int = 120,
+    max_tokens: int = 16384,
+    timeout: int = 180,
     temperature: float = 0.2,
 ) -> tuple[dict[str, Any], float]:
     """Call OpenAI-compatible chat/completions endpoint with retry/backoff; returns (response_json, elapsed_ms)."""
@@ -217,7 +217,8 @@ def call_llm(
         payload["tool_choice"] = "auto"
 
     last_err = ""
-    for attempt in range(3):
+    backoffs = (2.0, 4.0, 8.0, 15.0, 25.0, 35.0, 45.0)
+    for attempt, wait_s in enumerate(backoffs, start=1):
         t0 = time.perf_counter()
         try:
             resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
@@ -228,14 +229,16 @@ def call_llm(
                 raise RuntimeError(f"Auth error HTTP {resp.status_code} from {cfg['provider']}: {resp.text[:240]}")
             if resp.status_code in (429, 500, 502, 503, 504):
                 last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
-                time.sleep(1.5 * (2**attempt))
+                ra = resp.headers.get("Retry-After")
+                sleep_s = min(float(ra), 60.0) if (ra and ra.replace(".", "", 1).isdigit()) else wait_s
+                time.sleep(sleep_s)
                 continue
             raise RuntimeError(f"LLM API HTTP {resp.status_code}: {resp.text[:300]}")
         except requests.RequestException as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(1.5 * (2**attempt))
+            time.sleep(wait_s)
 
-    raise RuntimeError(f"LLM call failed after 3 attempts: {last_err}")
+    raise RuntimeError(f"LLM call failed after {len(backoffs)} attempts: {last_err}")
 
 
 def _extract_fallback_tool_calls(content: str) -> list[dict[str, Any]]:
