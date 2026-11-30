@@ -1,13 +1,39 @@
-import sys, os, subprocess, requests, json, time, xml.etree.ElementTree as ET
+import difflib
+import fnmatch
+import hashlib
+import json
+import netrc
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
+
+import requests
+
 try:
     from openpyxl import Workbook
 except ImportError:
     Workbook = None
 
+
+# ==========================================
+# ENV & ~/.netrc CREDENTIAL RESOLUTION (v3.0)
+# ==========================================
 def load_dotenv_simple():
-    """Lightweight .env loader so python-dotenv is not required."""
-    for candidate in [Path.cwd() / "config.env", Path.cwd() / ".env", Path(__file__).resolve().parent / "config.env", Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / "config.env", Path(__file__).resolve().parent.parent / ".env"]:
+    """Lightweight .env loader (zero python-dotenv dependency) + ~/.netrc OpenRouter fallback."""
+    for candidate in [
+        Path.cwd() / "config.env",
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parent / "config.env",
+        Path(__file__).resolve().parent / ".env",
+        Path(__file__).resolve().parent.parent / "config.env",
+        Path(__file__).resolve().parent.parent / ".env",
+    ]:
         if candidate.exists():
             for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = line.strip()
@@ -17,47 +43,82 @@ def load_dotenv_simple():
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
             break
 
-load_dotenv_simple()
-import json
-import uuid
+    # Fallback: resolve OpenRouter API key from ~/.netrc without duplicating secrets into repo files
+    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+        key = get_openrouter_api_key_from_netrc()
+        if key:
+            os.environ["OPENROUTER_API_KEY"] = key
 
+
+def get_openrouter_api_key_from_netrc() -> str:
+    """Read OpenRouter API key from ~/.netrc (hosts: openrouter.ai, openrouter). Never prints secret."""
+    netrc_path = Path.home() / ".netrc"
+    if not netrc_path.exists():
+        return ""
+    try:
+        parsed = netrc.netrc(str(netrc_path))
+        for host in ("openrouter.ai", "openrouter", "api.openrouter.ai"):
+            auth = parsed.authenticators(host)
+            if auth and auth[2]:
+                return auth[2].strip()
+    except Exception:
+        # Fail-closed: malformed ~/.netrc returns empty string; caller reports missing key cleanly
+        return ""
+    return ""
+
+
+load_dotenv_simple()
 
 
 # ==========================================
-# SANDBOX & USER PERMISSION GATE (v2.0)
+# SANDBOX & USER PERMISSION GATE (v2.0 -> v3.0)
 # ==========================================
 SANDBOX_DIR = Path(os.getenv("AGENT_WORK_DIR", os.getcwd())).resolve()
 ASK_OUTSIDE_DIR = os.getenv("ASK_OUTSIDE_DIR", "1") == "1"
 ASK_BINARY_EXEC = os.getenv("ASK_BINARY_EXEC", "1") == "1"
 ASK_SUDO = os.getenv("ASK_SUDO", "1") == "1"
 ASK_SKILL_DOWNLOAD = os.getenv("ASK_SKILL_DOWNLOAD", "1") == "1"
+STRICT_READ_BEFORE_EDIT = os.getenv("STRICT_READ_BEFORE_EDIT", "1") == "1"
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "AGENT_RUNS", ".pytest_cache", ".mypy_cache"}
 
 
-def request_user_permission(category: str, detail: str, requires_sudo: bool = False) -> tuple[bool, str]:
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def request_user_permission(
+    category: str,
+    detail: str,
+    requires_sudo: bool = False,
+    sandbox_dir: Path | None = None,
+) -> tuple[bool, str]:
     """
-    Ask the user for explicit permission before performing sensitive actions:
-    - Accessing files outside SANDBOX_DIR
-    - Running binary/shell commands
-    - Running sudo / apt_install commands (Special Sudo Gate)
-    - Downloading external skills from the web
-
+    Ask the user for explicit permission before sensitive actions.
     Works both in interactive terminal (/dev/tty) and via PERMISSION_REQUEST.json
-    so the Orchestrator CLI and Web UI (server.py) can display an approval modal.
+    for the Orchestrator CLI and Web UI (server.py).
     """
+    work_root = (sandbox_dir or SANDBOX_DIR).resolve()
     req_id = uuid.uuid4().hex[:8]
-    req_file = SANDBOX_DIR / "PERMISSION_REQUEST.json"
-    resp_file = SANDBOX_DIR / "PERMISSION_RESPONSE.json"
+    req_file = work_root / "PERMISSION_REQUEST.json"
+    resp_file = work_root / "PERMISSION_RESPONSE.json"
 
-    badge = "🛑 [SUDO PERMISSION REQUIRED / SUDO İZNİ GEREKLİ]" if requires_sudo else f"⚠️  [PERMISSION REQUEST / İZİN İSTEĞİ: {category}]"
+    badge = (
+        "🛑 [SUDO PERMISSION REQUIRED / SUDO İZNİ GEREKLİ]"
+        if requires_sudo
+        else f"⚠️  [PERMISSION REQUEST / İZİN İSTEĞİ: {category}]"
+    )
     prompt_msg = (
         f"\n{'='*65}\n"
         f"{badge}\n"
-        f"Sandbox Dir : {SANDBOX_DIR}\n"
+        f"Workspace   : {work_root}\n"
         f"Action      : {detail}\n"
         f"{'='*65}"
     )
 
-    # Write request file so Web UI / Orchestrator can also see and answer it
+    if os.getenv("PERMISSION_MODE", "interactive") == "auto_approve":
+        return True, ""
+
     req_payload = {
         "id": req_id,
         "category": category,
@@ -72,20 +133,14 @@ def request_user_permission(category: str, detail: str, requires_sudo: bool = Fa
     except Exception:
         pass
 
-    # If launched directly in an interactive terminal, prompt via /dev/tty alongside file polling
-    if os.getenv("PERMISSION_MODE", "interactive") == "auto_approve":
-        if req_file.exists():
-            req_file.unlink()
-        return True, ""
-
     try:
-        # Try opening controlling terminal directly if available and not in background daemon mode
         if os.getenv("INTERACTIVE_TTY", "1") == "1" and os.isatty(0):
             print(prompt_msg, file=sys.stderr, flush=True)
             ans = input("Approve / Onayla? [y/N]: ").strip().lower()
             sudo_pw = ""
             if ans in ("y", "yes", "e", "evet") and requires_sudo:
                 import getpass
+
                 sudo_pw = getpass.getpass("Enter sudo password (leave empty if passwordless/cached): ")
             if req_file.exists():
                 req_file.unlink()
@@ -93,7 +148,6 @@ def request_user_permission(category: str, detail: str, requires_sudo: bool = Fa
     except Exception:
         pass
 
-    # Otherwise wait for Orchestrator CLI or Web UI to write PERMISSION_RESPONSE.json
     print(prompt_msg + "\nWaiting for user approval via Orchestrator / Web UI...", file=sys.stderr, flush=True)
     start_wait = time.time()
     while time.time() - start_wait < 300:
@@ -115,151 +169,563 @@ def request_user_permission(category: str, detail: str, requires_sudo: bool = Fa
     return False, ""
 
 
-def resolve_sandbox_path(raw_path: str, action_name: str = "file_access") -> tuple[bool, Path | str]:
+def resolve_sandbox_path(
+    raw_path: str,
+    action_name: str = "file_access",
+    sandbox_dir: Path | None = None,
+) -> tuple[bool, Path | str]:
     """
-    Resolves a path relative to SANDBOX_DIR.
-    If the target escapes SANDBOX_DIR (e.g. '../' or '/etc/passwd'), prompts user for permission.
+    Resolves a path relative to workspace/sandbox root.
+    If the target escapes root (e.g. '../' or '/etc/passwd'), prompts user for permission.
     """
+    work_root = (sandbox_dir or SANDBOX_DIR).resolve()
     p = Path(raw_path)
-    resolved = (p if p.is_absolute() else (SANDBOX_DIR / p)).resolve()
+    resolved = (p if p.is_absolute() else (work_root / p)).resolve()
 
-    # Check if resolved path is inside SANDBOX_DIR
-    is_inside = (resolved == SANDBOX_DIR) or (SANDBOX_DIR in resolved.parents)
+    is_inside = (resolved == work_root) or (work_root in resolved.parents)
     if not is_inside and ASK_OUTSIDE_DIR:
         ok, _ = request_user_permission(
             "OUTSIDE_SANDBOX_DIRECTORY",
-            f"Tool '{action_name}' wants to access path outside sandbox: {resolved}"
+            f"Tool '{action_name}' wants to access path outside workspace: {resolved}",
+            sandbox_dir=work_root,
         )
         if not ok:
-            return False, f"PERMISSION_DENIED: Access outside sandbox ({resolved}) was rejected by user."
+            return False, f"PERMISSION_DENIED: Access outside workspace ({resolved}) was rejected by user."
     return True, resolved
+
+
+# ==========================================
+# IN-PROCESS TOOL RUNTIME (v3.0 CODEX CORE)
+# Why in-process over subprocess-per-tool:
+#   1. Shares read_hashes (read-before-edit & stale-file guard) and modified_files across turns.
+#   2. Decouples user permission waits (up to 300s) from shell command timeouts.
+#   3. Adds zero-overhead per-call clock telemetry (elapsed_ms) for profiling.
+# ==========================================
+class ToolRuntime:
+    def __init__(self, workspace_dir: str | Path | None = None, strict_read_before_edit: bool | None = None):
+        self.workspace_dir = Path(workspace_dir or SANDBOX_DIR).resolve()
+        self.strict_read_before_edit = (
+            STRICT_READ_BEFORE_EDIT if strict_read_before_edit is None else strict_read_before_edit
+        )
+        self.read_hashes: dict[str, str] = {}
+        self.modified_files: list[str] = []
+        self.tool_stats: list[dict[str, Any]] = []
+
+    def _resolve(self, raw_path: str, action: str) -> tuple[bool, Path | str]:
+        return resolve_sandbox_path(raw_path, action_name=action, sandbox_dir=self.workspace_dir)
+
+    def _record_read(self, target: Path) -> None:
+        try:
+            self.read_hashes[str(target)] = _sha256_bytes(target.read_bytes())
+        except Exception:
+            pass
+
+    def _record_modified(self, target: Path) -> None:
+        self._record_read(target)
+        rel = str(target.relative_to(self.workspace_dir)) if self.workspace_dir in target.parents else str(target)
+        if rel not in self.modified_files:
+            self.modified_files.append(rel)
+
+    def dispatch(self, name: str, arguments: dict[str, Any] | list[Any]) -> tuple[str, float]:
+        """Execute a tool by name with dict (native tool-calling) or list (legacy) args. Returns (output, elapsed_ms)."""
+        t0 = time.perf_counter()
+        fn = getattr(self, name, None) or getattr(Tools, name, None)
+        if fn is None or name.startswith("_") or name == "dispatch":
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return f"ERROR: Unknown tool '{name}'.", elapsed_ms
+        try:
+            if isinstance(arguments, dict):
+                out = fn(**arguments)
+            elif isinstance(arguments, list):
+                out = fn(*arguments)
+            else:
+                out = fn(arguments)
+            out_str = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
+        except TypeError as te:
+            out_str = f"ERROR: Invalid arguments for '{name}': {te}"
+        except Exception as exc:
+            out_str = f"ERROR: Tool '{name}' raised {type(exc).__name__}: {exc}"
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.tool_stats.append({"tool": name, "elapsed_ms": round(elapsed_ms, 1)})
+        return out_str, elapsed_ms
+
+    # ---- File & Codebase Navigation ----
+    def read(self, path: str) -> str:
+        ok, target = self._resolve(path, "read")
+        if not ok:
+            return str(target)
+        try:
+            raw = target.read_bytes()
+            self.read_hashes[str(target)] = _sha256_bytes(raw)
+            return raw[:10_000_000].decode("utf-8", errors="replace")
+        except Exception as e:
+            return f"ERROR: {e}"
+
+    def read_range(self, path: str, start_line: int | str = 1, end_line: int | str = 200) -> str:
+        """Read a 1-based inclusive line slice with line numbers and record file hash for safe editing."""
+        ok, target = self._resolve(path, "read_range")
+        if not ok:
+            return str(target)
+        try:
+            s = max(1, int(start_line))
+            e = max(s, int(end_line))
+        except ValueError:
+            return f"ERROR: start_line ({start_line}) and end_line ({end_line}) must be integers."
+        try:
+            raw = target.read_bytes()
+            self.read_hashes[str(target)] = _sha256_bytes(raw)
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            total = len(lines)
+            if total == 0:
+                return f"[{path}: empty file (0 lines)]"
+            s = min(s, total)
+            e = min(e, total)
+            header = f"[{path}: showing lines {s}-{e} of {total}]"
+            numbered = [f"{idx:5d} | {lines[idx - 1]}" for idx in range(s, e + 1)]
+            return header + "\n" + "\n".join(numbered)
+        except Exception as exc:
+            return f"ERROR reading {path}: {exc}"
+
+    def find_files(self, pattern: str = "*", path: str = ".", max_results: int | str = 100) -> str:
+        """Recursively find files matching glob or substring pattern, skipping noisy directories."""
+        ok, target = self._resolve(path, "find_files")
+        if not ok:
+            return str(target)
+        try:
+            limit = max(1, min(500, int(max_results)))
+        except ValueError:
+            limit = 100
+        matches: list[str] = []
+        has_wild = any(ch in pattern for ch in ("*", "?", "["))
+        try:
+            for root, dirs, files in os.walk(target):
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                for fname in sorted(files):
+                    full = Path(root) / fname
+                    rel = str(full.relative_to(target))
+                    matched = (
+                        fnmatch.fnmatch(fname, pattern) or fnmatch.fnmatch(rel, pattern)
+                        if has_wild
+                        else (pattern.lower() in rel.lower())
+                    )
+                    if matched:
+                        matches.append(rel)
+                        if len(matches) >= limit:
+                            return "\n".join(matches) + f"\n... (truncated at {limit} matches)"
+            return "\n".join(matches) if matches else f"No files matched '{pattern}' under {path}."
+        except Exception as exc:
+            return f"ERROR in find_files: {exc}"
+
+    def grep_search(
+        self,
+        pattern: str,
+        path: str = ".",
+        file_glob: str = "*",
+        max_matches: int | str = 50,
+    ) -> str:
+        """Pure-Python regex/literal codebase search (works without ripgrep installed)."""
+        ok, target = self._resolve(path, "grep_search")
+        if not ok:
+            return str(target)
+        try:
+            limit = max(1, min(200, int(max_matches)))
+        except ValueError:
+            limit = 50
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            rx = re.compile(re.escape(pattern))
+
+        hits: list[str] = []
+        files_to_scan: list[Path] = []
+        if target.is_file():
+            files_to_scan.append(target)
+        else:
+            for root, dirs, files in os.walk(target):
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                for fname in sorted(files):
+                    if fnmatch.fnmatch(fname, file_glob):
+                        files_to_scan.append(Path(root) / fname)
+
+        for fpath in files_to_scan:
+            try:
+                if fpath.stat().st_size > 2_000_000:
+                    continue
+                raw = fpath.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    continue  # skip binary files
+                text = raw.decode("utf-8", errors="replace")
+            except Exception:
+                continue
+            rel = str(fpath.relative_to(self.workspace_dir)) if self.workspace_dir in fpath.parents else str(fpath)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{lineno}: {line.strip()[:200]}")
+                    if len(hits) >= limit:
+                        return "\n".join(hits) + f"\n... (truncated at {limit} matches)"
+        return "\n".join(hits) if hits else f"No matches for /{pattern}/ under {path}."
+
+    def list(self, path: str = ".") -> str:
+        ok, target = self._resolve(path, "list")
+        if not ok:
+            return str(target)
+        try:
+            entries = []
+            for name in sorted(os.listdir(target)):
+                full = target / name
+                entries.append(f"{name}/" if full.is_dir() else name)
+            return "\n".join(entries)
+        except Exception as e:
+            return f"ERROR listing {path}: {e}"
+
+    def mkdir(self, path: str) -> str:
+        ok, target = self._resolve(path, "mkdir")
+        if not ok:
+            return str(target)
+        try:
+            os.makedirs(target, exist_ok=True)
+            return f"Created directory {path}"
+        except Exception as e:
+            return f"ERROR creating directory {path}: {e}"
+
+    def write(self, path: str, content: str) -> str:
+        ok, target = self._resolve(path, "write")
+        if not ok:
+            return str(target)
+        try:
+            existed = target.exists()
+            old_lines = target.read_text(encoding="utf-8", errors="replace").splitlines() if existed else []
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            self._record_modified(target)
+            new_lines = content.splitlines()
+            return f"Written {path} ({len(new_lines)} lines, {'overwritten' if existed else 'created'}; was {len(old_lines)} lines)"
+        except Exception as e:
+            return f"ERROR writing {path}: {e}"
+
+    def append(self, path: str, content: str) -> str:
+        ok, target = self._resolve(path, "append")
+        if not ok:
+            return str(target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "a", encoding="utf-8") as f:
+                f.write(content)
+            self._record_modified(target)
+            return f"Appended {len(content)} chars to {path}"
+        except Exception as e:
+            return f"ERROR appending {path}: {e}"
+
+    def edit(self, path: str, old: str, new: str, occurrence: int | str = "unique") -> str:
+        """
+        Strict anti-hallucination file editor:
+        - Requires file to have been read in this session and unchanged on disk (when strict_read_before_edit=True).
+        - Fails loudly if old text is absent (no silent no-op edits).
+        - Refuses ambiguous multi-matches unless occurrence='all' or explicit count is passed.
+        - Returns a unified diff of exact lines changed.
+        """
+        ok, target = self._resolve(path, "edit")
+        if not ok:
+            return str(target)
+        if not target.exists():
+            return f"ERROR: Cannot edit '{path}' because file does not exist. Use 'write' to create new files."
+        if not old:
+            return "ERROR: 'old' text cannot be empty."
+
+        try:
+            raw = target.read_bytes()
+            current_hash = _sha256_bytes(raw)
+            if self.strict_read_before_edit:
+                seen_hash = self.read_hashes.get(str(target))
+                if seen_hash is None:
+                    return (
+                        f"ERROR: Read-before-edit guard blocked edit on '{path}'. "
+                        f"Call read_range('{path}', ...) first so you edit grounded line content."
+                    )
+                if seen_hash != current_hash:
+                    return (
+                        f"ERROR: Stale-file guard blocked edit on '{path}' because the file changed on disk since your last read. "
+                        f"Re-read '{path}' before editing."
+                    )
+
+            content = raw.decode("utf-8", errors="replace")
+            count = content.count(old)
+            if count == 0:
+                return (
+                    f"ERROR: Target text not found in '{path}'. "
+                    f"Use read_range('{path}', ...) to verify exact whitespace and characters."
+                )
+
+            occ_str = str(occurrence).strip().lower()
+            if occ_str in ("unique", "1") and count > 1:
+                if occ_str == "unique":
+                    return (
+                        f"ERROR: Target text matches {count} times in '{path}' (ambiguous). "
+                        f"Include more surrounding context lines or pass occurrence='all'."
+                    )
+            if occ_str == "all":
+                new_content = content.replace(old, new)
+                replaced = count
+            elif occ_str == "unique":
+                new_content = content.replace(old, new, 1)
+                replaced = 1
+            else:
+                try:
+                    occ_int = int(occ_str)
+                except ValueError:
+                    return f"ERROR: occurrence '{occurrence}' must be 'unique', 'all', or an integer."
+                new_content = content.replace(old, new, occ_int)
+                replaced = min(count, occ_int) if occ_int >= 0 else count
+
+            if new_content == content:
+                return f"WARNING: No changes made to '{path}' (old and new text are identical)."
+
+            target.write_text(new_content, encoding="utf-8")
+            self._record_modified(target)
+
+            diff_lines = list(
+                difflib.unified_diff(
+                    content.splitlines(),
+                    new_content.splitlines(),
+                    fromfile=f"a/{path}",
+                    tofile=f"b/{path}",
+                    lineterm="",
+                    n=2,
+                )
+            )
+            diff_preview = "\n".join(diff_lines[:60])
+            if len(diff_lines) > 60:
+                diff_preview += f"\n... ({len(diff_lines) - 60} more diff lines)"
+            return f"Edited {path} ({replaced} occurrence(s) replaced):\n{diff_preview}"
+        except Exception as e:
+            return f"ERROR editing {path}: {e}"
+
+    # ---- Git Workspace Inspection ----
+    def git_status(self) -> str:
+        """Return short git status for the active workspace."""
+        try:
+            res = subprocess.run(
+                ["git", "status", "--short", "--branch"],
+                cwd=str(self.workspace_dir),
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            if res.returncode != 0:
+                return f"Not a git repository (or git error): {res.stderr.strip()}"
+            return res.stdout.strip() or "Working tree clean."
+        except Exception as exc:
+            return f"ERROR running git_status: {exc}"
+
+    def git_diff(self, path: str = "") -> str:
+        """Return unified git diff for the active workspace (or a specific file path)."""
+        cmd = ["git", "diff"]
+        if path:
+            ok, target = self._resolve(path, "git_diff")
+            if not ok:
+                return str(target)
+            cmd.extend(["--", str(target)])
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(self.workspace_dir),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            if res.returncode != 0:
+                return f"Not a git repository (or git error): {res.stderr.strip()}"
+            out = res.stdout.strip()
+            return out[:16000] if out else "No unstaged git diff."
+        except Exception as exc:
+            return f"ERROR running git_diff: {exc}"
+
+    # ---- Execution Tools (timeout applies AFTER user permission approval) ----
+    def run_shell_command(self, cmd: str, timeout: int | str = 60) -> str:
+        try:
+            timeout_sec = max(5, min(300, int(timeout)))
+        except ValueError:
+            timeout_sec = 60
+        try:
+            needs_sudo = any(
+                tok in f" {cmd} "
+                for tok in (" sudo ", " su ", " pkexec ", " apt ", " apt-get ", " pacman ", " systemctl ")
+            )
+            if needs_sudo and ASK_SUDO:
+                ok, sudo_pw = request_user_permission(
+                    "SUDO_COMMAND", f"run_shell_command: {cmd}", requires_sudo=True, sandbox_dir=self.workspace_dir
+                )
+                if not ok:
+                    return "PERMISSION_DENIED: User rejected sudo/privileged command execution."
+                if sudo_pw and "sudo " in cmd and "sudo -S" not in cmd:
+                    cmd = cmd.replace("sudo ", "sudo -S ", 1)
+                    result = subprocess.run(
+                        cmd,
+                        shell=True,
+                        input=sudo_pw + "\n",
+                        text=True,
+                        capture_output=True,
+                        cwd=str(self.workspace_dir),
+                        timeout=timeout_sec,
+                    )
+                    return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
+            elif ASK_BINARY_EXEC:
+                ok, _ = request_user_permission(
+                    "BINARY_COMMAND", f"run_shell_command: {cmd}", requires_sudo=False, sandbox_dir=self.workspace_dir
+                )
+                if not ok:
+                    return "PERMISSION_DENIED: User rejected binary/shell command execution."
+
+            result = subprocess.run(
+                cmd, shell=True, text=True, capture_output=True, cwd=str(self.workspace_dir), timeout=timeout_sec
+            )
+            return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
+        except subprocess.TimeoutExpired:
+            return f"TIMEOUT: Command exceeded {timeout_sec}s limit: {cmd}"
+        except Exception as e:
+            return f"Execution failed: {e}"
+
+    def run_shell_script(self, path: str, timeout: int | str = 60) -> str:
+        ok_path, target = self._resolve(path, "run_shell_script")
+        if not ok_path:
+            return str(target)
+        try:
+            timeout_sec = max(5, min(300, int(timeout)))
+        except ValueError:
+            timeout_sec = 60
+        if ASK_BINARY_EXEC:
+            ok, _ = request_user_permission("SHELL_SCRIPT", f"bash {target}", sandbox_dir=self.workspace_dir)
+            if not ok:
+                return "PERMISSION_DENIED: User rejected shell script execution."
+        try:
+            result = subprocess.run(
+                ["bash", str(target)], text=True, capture_output=True, cwd=str(self.workspace_dir), timeout=timeout_sec
+            )
+            return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
+        except subprocess.TimeoutExpired:
+            return f"TIMEOUT: Script exceeded {timeout_sec}s limit: {path}"
+        except Exception as e:
+            return f"Execution failed: {e}"
+
+    def run_python_script(self, path: str, timeout: int | str = 60) -> str:
+        ok_path, target = self._resolve(path, "run_python_script")
+        if not ok_path:
+            return str(target)
+        try:
+            timeout_sec = max(5, min(300, int(timeout)))
+        except ValueError:
+            timeout_sec = 60
+        try:
+            result = subprocess.run(
+                [sys.executable, str(target)],
+                text=True,
+                capture_output=True,
+                cwd=str(self.workspace_dir),
+                timeout=timeout_sec,
+            )
+            return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
+        except subprocess.TimeoutExpired:
+            return f"TIMEOUT: Python script exceeded {timeout_sec}s limit: {path}"
+        except Exception as e:
+            return f"Execution failed: {e}"
+
+    def pip_install(self, pkgs: str) -> str:
+        return Tools.pip_install(pkgs)
+
+    def apt_install(self, pkgs: str) -> str:
+        return Tools.apt_install(pkgs)
+
+    def http(self, method: str, url: str, data: str | None = None, headers: str | None = None) -> str:
+        return Tools.http(method, url, data, headers)
+
+    def web_search(self, query: str, num_results: str | int = "5") -> str:
+        return Tools.web_search(query, str(num_results))
+
+    def web_fetch(self, url: str, output_format: str = "text", max_chars: str | int = "40000") -> str:
+        return Tools.web_fetch(url, output_format=output_format, max_chars=str(max_chars))
+
+    def web_fetch_txt(self, url: str, max_chars: str | int = "40000") -> str:
+        return Tools.web_fetch_txt(url, max_chars=str(max_chars))
+
+    def web_fetch_txt2file(self, url: str, out_path: str = "web_page.txt", raw: bool | str = False) -> str:
+        ok, target = self._resolve(out_path, "web_fetch_txt2file")
+        if not ok:
+            return str(target)
+        is_raw = raw is True or str(raw).strip().lower() in ("1", "true", "yes")
+        return Tools.web_fetch_txt2file(url, str(target), raw=is_raw)
+
+    def skill_search(self, query: str = "") -> str:
+        return Tools.skill_search(query)
+
+    def skill_download(self, url_or_name: str) -> str:
+        return Tools.skill_download(url_or_name, sandbox_dir=self.workspace_dir)
+
+    def timestamp(self) -> str:
+        return Tools.timestamp()
+
+
+# ==========================================
+# LEGACY STATIC TOOLS CLASS (CLI & BACKWARD COMPATIBILITY)
+# ==========================================
+_DEFAULT_RUNTIME = ToolRuntime(SANDBOX_DIR, strict_read_before_edit=False)
 
 
 class Tools:
     @staticmethod
     def read(path):
-        ok, target = resolve_sandbox_path(path, "read")
-        if not ok:
-            return target
-        try:
-            with open(target, "r", encoding="utf-8", errors="replace") as f:
-                return f.read(10_000_000)
-        except Exception as e:
-            return f"Error: {e}"
+        return _DEFAULT_RUNTIME.read(path)
+
+    @staticmethod
+    def read_range(path, start_line=1, end_line=200):
+        return _DEFAULT_RUNTIME.read_range(path, start_line, end_line)
+
+    @staticmethod
+    def find_files(pattern="*", path=".", max_results=100):
+        return _DEFAULT_RUNTIME.find_files(pattern, path, max_results)
+
+    @staticmethod
+    def grep_search(pattern, path=".", file_glob="*", max_matches=50):
+        return _DEFAULT_RUNTIME.grep_search(pattern, path, file_glob, max_matches)
+
+    @staticmethod
+    def git_status():
+        return _DEFAULT_RUNTIME.git_status()
+
+    @staticmethod
+    def git_diff(path=""):
+        return _DEFAULT_RUNTIME.git_diff(path)
 
     @staticmethod
     def write(path, content):
-        ok, target = resolve_sandbox_path(path, "write")
-        if not ok:
-            return target
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(content)
-            return f"Written {path}"
-        except Exception as e:
-            return f"Error writing {path}: {e}"
+        return _DEFAULT_RUNTIME.write(path, content)
 
     @staticmethod
     def list(path="."):
-        ok, target = resolve_sandbox_path(path, "list")
-        if not ok:
-            return target
-        try:
-            return "\n".join(sorted(os.listdir(target)))
-        except Exception as e:
-            return f"Error listing {path}: {e}"
+        return _DEFAULT_RUNTIME.list(path)
 
     @staticmethod
     def append(path, content):
-        ok, target = resolve_sandbox_path(path, "append")
-        if not ok:
-            return target
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "a", encoding="utf-8") as f:
-                f.write(content)
-            return f"Appended to {path}"
-        except Exception as e:
-            return f"Error appending {path}: {e}"
+        return _DEFAULT_RUNTIME.append(path, content)
 
     @staticmethod
     def mkdir(path):
-        ok, target = resolve_sandbox_path(path, "mkdir")
-        if not ok:
-            return target
-        try:
-            os.makedirs(target, exist_ok=True)
-            return f"Created directory {path}"
-        except Exception as e:
-            return f"Error creating directory {path}: {e}"
+        return _DEFAULT_RUNTIME.mkdir(path)
 
     @staticmethod
-    def edit(path, old, new, occ=1):
-        ok, target = resolve_sandbox_path(path, "edit")
-        if not ok:
-            return target
-        try:
-            with open(target, "r", encoding="utf-8") as f:
-                content = f.read()
-            try:
-                occ_int = int(occ)
-            except ValueError:
-                return f"Error: Occurrence '{occ}' is not an integer"
-            new_content = content.replace(old, new, occ_int)
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(new_content)
-            return f"Edited {path}"
-        except Exception as e:
-            return f"Error editing {path}: {e}"
+    def edit(path, old, new, occ="unique"):
+        return _DEFAULT_RUNTIME.edit(path, old, new, occ)
 
     @staticmethod
-    def run_shell_command(cmd):
-        try:
-            needs_sudo = any(tok in f" {cmd} " for tok in (" sudo ", " su ", " pkexec ", " apt ", " apt-get ", " pacman ", " systemctl "))
-            if needs_sudo and ASK_SUDO:
-                ok, sudo_pw = request_user_permission("SUDO_COMMAND", f"run_shell_command: {cmd}", requires_sudo=True)
-                if not ok:
-                    return "PERMISSION_DENIED: User rejected sudo/privileged command execution."
-                if sudo_pw and "sudo " in cmd and "sudo -S" not in cmd:
-                    cmd = cmd.replace("sudo ", "sudo -S ", 1)
-                    result = subprocess.run(cmd, shell=True, input=sudo_pw + "\n", text=True, capture_output=True, cwd=str(SANDBOX_DIR))
-                    return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
-            elif ASK_BINARY_EXEC:
-                ok, _ = request_user_permission("BINARY_COMMAND", f"run_shell_command: {cmd}", requires_sudo=False)
-                if not ok:
-                    return "PERMISSION_DENIED: User rejected binary/shell command execution."
-
-            result = subprocess.run(cmd, shell=True, text=True, capture_output=True, cwd=str(SANDBOX_DIR))
-            return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
-        except Exception as e:
-            return f"Execution failed: {e}"
+    def run_shell_command(cmd, timeout=60):
+        return _DEFAULT_RUNTIME.run_shell_command(cmd, timeout)
 
     @staticmethod
-    def run_shell_script(path):
-        ok_path, target = resolve_sandbox_path(path, "run_shell_script")
-        if not ok_path:
-            return target
-        if ASK_BINARY_EXEC:
-            ok, _ = request_user_permission("SHELL_SCRIPT", f"bash {target}")
-            if not ok:
-                return "PERMISSION_DENIED: User rejected shell script execution."
-        try:
-            result = subprocess.run(["bash", str(target)], text=True, capture_output=True, cwd=str(SANDBOX_DIR))
-            return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
-        except Exception as e:
-            return f"Execution failed: {e}"
+    def run_shell_script(path, timeout=60):
+        return _DEFAULT_RUNTIME.run_shell_script(path, timeout)
 
     @staticmethod
-    def run_python_script(path):
-        ok_path, target = resolve_sandbox_path(path, "run_python_script")
-        if not ok_path:
-            return target
-        try:
-            result = subprocess.run([sys.executable, str(target)], text=True, capture_output=True, cwd=str(SANDBOX_DIR))
-            return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}\nReturn Code: {result.returncode}"
-        except Exception as e:
-            return f"Execution failed: {e}"
+    def run_python_script(path, timeout=60):
+        return _DEFAULT_RUNTIME.run_python_script(path, timeout)
 
     @staticmethod
     def pip_install(pkgs):
@@ -269,7 +735,11 @@ class Tools:
                 return "PERMISSION_DENIED: User rejected pip package installation."
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "pip", "install"] + pkgs.split(" "), text=True, capture_output=True, cwd=str(SANDBOX_DIR)
+                [sys.executable, "-m", "pip", "install"] + pkgs.split(" "),
+                text=True,
+                capture_output=True,
+                cwd=str(SANDBOX_DIR),
+                timeout=120,
             )
             return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}"
         except Exception as e:
@@ -278,7 +748,9 @@ class Tools:
     @staticmethod
     def apt_install(pkgs):
         if ASK_SUDO:
-            ok, sudo_pw = request_user_permission("SUDO_APT_INSTALL", f"sudo apt-get install -y {pkgs}", requires_sudo=True)
+            ok, sudo_pw = request_user_permission(
+                "SUDO_APT_INSTALL", f"sudo apt-get install -y {pkgs}", requires_sudo=True
+            )
             if not ok:
                 return "PERMISSION_DENIED: User rejected sudo package installation (apt_install)."
         else:
@@ -289,12 +761,13 @@ class Tools:
 
             prefix = ["sudo", "-S"] if sudo_pw else (["sudo"] if os.geteuid() != 0 else [])
             inp = (sudo_pw + "\n") if sudo_pw else None
-            subprocess.run(prefix + ["apt-get", "update"], input=inp, text=True, capture_output=True)
+            subprocess.run(prefix + ["apt-get", "update"], input=inp, text=True, capture_output=True, timeout=120)
             result = subprocess.run(
                 prefix + ["apt-get", "install", "-y"] + pkgs.split(" "),
                 input=inp,
                 text=True,
                 capture_output=True,
+                timeout=180,
             )
             return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}"
         except Exception as e:
@@ -307,7 +780,7 @@ class Tools:
                 try:
                     headers = json.loads(headers) if isinstance(headers, str) else headers
                 except json.JSONDecodeError:
-                    return f"Error: Malformed JSON headers"
+                    return "Error: Malformed JSON headers"
             r = requests.request(method, url, data=data, headers=headers, timeout=8)
             return r.text[:200_000]
         except Exception as e:
@@ -323,6 +796,7 @@ class Tools:
         # 1. Fast DuckDuckGo Lite POST (~0.7s)
         try:
             from bs4 import BeautifulSoup
+
             r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=6)
             if r.status_code == 200:
                 soup = BeautifulSoup(r.text, "html.parser")
@@ -336,11 +810,14 @@ class Tools:
         except Exception:
             pass
 
-        # 2. If query is about news/today/headlines or DDG returned few results, also query Google News RSS (~0.6s)
+        # 2. Google News RSS fallback (zero-dependency regex parser)
         q_low = query.lower()
-        if len(results) < 3 or any(k in q_low for k in ("news", "headline", "today", "world", "haber", "gündem", "son dakika")):
+        if len(results) < 3 or any(
+            k in q_low for k in ("news", "headline", "today", "world", "haber", "gündem", "son dakika")
+        ):
             try:
-                import urllib.parse, re
+                import urllib.parse
+
                 rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
                 r2 = requests.get(rss_url, headers=headers, timeout=5)
                 items = re.findall(
@@ -357,7 +834,7 @@ class Tools:
 
     @staticmethod
     def web_fetch(url, output_format="text", max_chars="40000"):
-        """Fast web/RSS fetch (6s timeout, no hanging Selenium ChromeDriver)."""
+        """Fast web/RSS fetch (6s timeout, graceful stdlib HTML strip fallback if bs4 missing)."""
         if ".pdf" in url[-5:].lower():
             return "Error: You should not fetch .pdf urls via web_fetch tool."
 
@@ -370,6 +847,7 @@ class Tools:
         def extract_text(html):
             try:
                 from bs4 import BeautifulSoup
+
                 soup = BeautifulSoup(html, "html.parser")
                 for script in soup(["script", "style"]):
                     script.decompose()
@@ -378,11 +856,15 @@ class Tools:
                 chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
                 return "\n".join(chunk for chunk in chunks if chunk)[:max_chars_int]
             except ImportError:
-                return html[:max_chars_int]
+                cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.I | re.S)
+                cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+                cleaned = re.sub(r"\s+", " ", cleaned).strip()
+                return cleaned[:max_chars_int]
 
         def extract_markdown(html):
             try:
                 import html2text
+
                 h = html2text.HTML2Text()
                 h.ignore_links = False
                 h.ignore_images = True
@@ -395,57 +877,52 @@ class Tools:
                 return html[:max_chars_int]
             elif fmt == "markdown":
                 return extract_markdown(html)
-            else:
-                return extract_text(html)
+            return extract_text(html)
 
-        # Fast attempt 1: httpx (6s timeout)
         try:
             import httpx
+
             with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
                 response = client.get(url)
                 response.raise_for_status()
                 return process_html(response.text, output_format)
         except Exception as e1:
-            # Fast attempt 2: requests (5s timeout)
             try:
                 response = requests.get(url, timeout=5.0, headers=headers)
                 response.raise_for_status()
                 return process_html(response.text, output_format)
-            except Exception:
-                return f"Fetch failed quickly (6s timeout) for {url}: {e1}"
+            except Exception as e2:
+                return f"Fetch failed quickly for {url}: {e1} / {e2}"
 
     @staticmethod
     def web_fetch_txt2file(url: str, out_path: str = "web_page.txt", raw: bool = False) -> str:
-        """Fetch page to file.
-        raw=False -> text/markdown (default)
-        raw=True  -> raw HTML
-        """
+        """Fetch page to file (sandbox-checked)."""
+        ok, target = resolve_sandbox_path(out_path, "web_fetch_txt2file")
+        if not ok:
+            return str(target)
         fmt = "html" if raw else "text"
         content = Tools.web_fetch(url, output_format=fmt)
-        if content.startswith("Error") or content.startswith("All fetch"):
+        if content.startswith("Error") or content.startswith("Fetch failed"):
             return content
 
-        # unique filename if it already exists
-        base, ext = os.path.splitext(out_path)
-        while os.path.exists(out_path):
-            out_path = f"{base}.{uuid.uuid4().hex}{ext}"
+        out_str = str(target)
+        base, ext = os.path.splitext(out_str)
+        while os.path.exists(out_str):
+            out_str = f"{base}.{uuid.uuid4().hex}{ext}"
 
         try:
-            os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-            with open(out_path, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(out_str) or ".", exist_ok=True)
+            with open(out_str, "w", encoding="utf-8") as f:
                 f.write(content)
         except Exception as e:
-            return f"Write failed for {out_path}: {e}"
-
-        return out_path
+            return f"Write failed for {out_str}: {e}"
+        return out_str
 
     @staticmethod
     def web_fetch_txt(url, max_chars="40000"):
-        """Fetch page text content only."""
         return Tools.web_fetch(url, output_format="text", max_chars=max_chars)
 
-
-    # ===== NEW (v2.0): VERIFIED WEB SKILL SEARCH & DOWNLOAD =====
+    # ===== VERIFIED WEB SKILL SEARCH & DOWNLOAD =====
     VERIFIED_SKILL_HOSTS = (
         "https://github.com/anthropics/skills",
         "https://raw.githubusercontent.com/anthropics/skills",
@@ -462,16 +939,11 @@ class Tools:
 
     @staticmethod
     def skill_search(query: str = ""):
-        """
-        Search verified official skill repositories (Anthropic/Claude, Google Gemini, OpenAI)
-        for SKILL.md capabilities matching `query`.
-        """
         results = []
         q_lower = query.strip().lower()
-        # 1. Query official anthropics/skills directory via GitHub API
         try:
             api_url = "https://api.github.com/repos/anthropics/skills/contents/skills"
-            r = requests.get(api_url, headers={"User-Agent": "Minik-Ajan-2.0"}, timeout=15)
+            r = requests.get(api_url, headers={"User-Agent": "Minik-Ajan-3.0"}, timeout=15)
             if r.status_code == 200:
                 for item in r.json():
                     name = item.get("name", "")
@@ -481,7 +953,6 @@ class Tools:
         except Exception:
             pass
 
-        # 2. Also run a scoped web search across verified skill repositories
         if q_lower:
             scoped_q = (
                 f'"{query}" SKILL.md (site:github.com/anthropics/skills OR '
@@ -499,25 +970,21 @@ class Tools:
         return "\n".join(results[:25])
 
     @staticmethod
-    def skill_download(url_or_name: str):
-        """
-        Download and activate a SKILL.md from a verified source (Google, Claude/Anthropic, OpenAI).
-        Strictly enforces source verification and asks the user for permission before saving/using.
-        """
+    def skill_download(url_or_name: str, sandbox_dir: Path | None = None):
+        work_root = (sandbox_dir or SANDBOX_DIR).resolve()
         target = url_or_name.strip()
-        # Allow shorthand skill name from anthropics/skills (e.g. "pdf", "mcp-builder", "webapp-testing")
         if not target.startswith("http://") and not target.startswith("https://"):
             safe_slug = "".join(c for c in target if c.isalnum() or c in ("-", "_"))
             target_url = f"https://raw.githubusercontent.com/anthropics/skills/main/skills/{safe_slug}/SKILL.md"
             skill_name = safe_slug
         else:
             target_url = target
-            # Convert github.com/.../blob/... URL to raw.githubusercontent.com if needed
             if "github.com/" in target_url and "/blob/" in target_url:
-                target_url = target_url.replace("https://github.com/", "https://raw.githubusercontent.com/").replace("/blob/", "/")
+                target_url = target_url.replace("https://github.com/", "https://raw.githubusercontent.com/").replace(
+                    "/blob/", "/"
+                )
             skill_name = Path(target_url).parent.name or "custom_skill"
 
-        # 1. Enforce Verified Source Allowlist
         if not any(target_url.lower().startswith(prefix) for prefix in Tools.VERIFIED_SKILL_HOSTS):
             return (
                 f"SECURITY_BLOCK: '{target_url}' is NOT from a verified skill provider.\n"
@@ -525,38 +992,35 @@ class Tools:
                 f"Google (github.com/google-gemini), OpenAI (github.com/openai), skills.sh, clawhub.ai."
             )
 
-        # 2. Fetch preview first to confirm it exists
         try:
-            r = requests.get(target_url, headers={"User-Agent": "Minik-Ajan-2.0"}, timeout=20)
+            r = requests.get(target_url, headers={"User-Agent": "Minik-Ajan-3.0"}, timeout=20)
             r.raise_for_status()
             content = r.text
         except Exception as e:
             return f"Failed to fetch verified skill from {target_url}: {e}"
 
         preview = "\n".join(content.splitlines()[:10])
-        # 3. Ask User Permission before saving/using the skill
         if ASK_SKILL_DOWNLOAD:
             ok, _ = request_user_permission(
                 "SKILL_DOWNLOAD_AND_USE",
-                f"Download & use verified skill '{skill_name}' from {target_url}\nPreview:\n{preview}"
+                f"Download & use verified skill '{skill_name}' from {target_url}\nPreview:\n{preview}",
+                sandbox_dir=work_root,
             )
             if not ok:
                 return f"PERMISSION_DENIED: User declined downloading/using skill '{skill_name}'."
 
-        skills_dir = SANDBOX_DIR / "SKILLS"
+        skills_dir = work_root / "SKILLS" / skill_name
         skills_dir.mkdir(parents=True, exist_ok=True)
-        out_file = skills_dir / f"{skill_name}_SKILL.md"
+        out_file = skills_dir / "SKILL.md"
         out_file.write_text(content, encoding="utf-8")
-        return f"SKILL_ACTIVATED ({out_file.name}):\n\n{content[:12000]}"
+        return f"SKILL_ACTIVATED ({skill_name} -> {out_file}):\n\n{content[:12000]}"
 
     @staticmethod
     def timestamp():
         return time.strftime("%Y-%m-%d %H:%M:%S")
 
-    # ===== NEW: PDF READ =====
     @staticmethod
     def pdf_read(path, pages=None):
-        """Extract text from PDF. pages='all' or '1,3,5' or '1-5'"""
         try:
             import pdfplumber
 
@@ -568,7 +1032,6 @@ class Tools:
                         if t:
                             text.append(t)
                 else:
-                    # Parse page selection: "1,3,5" or "1-5" (1-indexed)
                     selected = set()
                     for part in str(pages).split(","):
                         part = part.strip()
@@ -584,10 +1047,8 @@ class Tools:
         except Exception as e:
             return f"Error: {e}"
 
-    # ===== NEW: PDF WRITE =====
     @staticmethod
     def pdf_write(path, text, title="Document"):
-        """Create simple PDF with text content"""
         try:
             from fpdf import FPDF
 
@@ -601,10 +1062,8 @@ class Tools:
         except Exception as e:
             return f"Error: {e}"
 
-    # ===== NEW: EXCEL PROCESSING =====
     @staticmethod
     def excel_read(path, sheet=None):
-        """Read Excel file, return list of dicts"""
         try:
             from openpyxl import load_workbook
 
@@ -620,14 +1079,11 @@ class Tools:
 
     @staticmethod
     def excel_write(path, data, sheet="Sheet1"):
-        """Write list of dicts to Excel"""
         try:
             from openpyxl import Workbook
 
-            # Parse data if string
             if isinstance(data, str):
                 data = json.loads(data)
-
             wb = Workbook()
             ws = wb.active
             ws.title = sheet
@@ -642,10 +1098,8 @@ class Tools:
         except Exception as e:
             return f"Error: {e}"
 
-    # ===== NEW: XML PROCESSING =====
     @staticmethod
     def xml_read(path):
-        """Read XML, return as dict-like structure"""
         try:
             tree = ET.parse(path)
             root = tree.getroot()
@@ -662,9 +1116,7 @@ class Tools:
 
     @staticmethod
     def xml_write(path, root_tag, data):
-        """Write simple XML from dict"""
         try:
-            # Parse data if string
             if isinstance(data, str):
                 data = json.loads(data)
             root = ET.Element(root_tag)
@@ -677,6 +1129,150 @@ class Tools:
             return f"Error: {e}"
 
 
+# ==========================================
+# NATIVE OPENROUTER / OPENAI TOOL SCHEMAS (Single Source of Truth)
+# ==========================================
+def _fn_schema(name: str, description: str, props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": required or [],
+            },
+        },
+    }
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    _fn_schema(
+        "read_range",
+        "Read a 1-based inclusive line range of a file with line numbers. Always read before editing.",
+        {
+            "path": {"type": "string", "description": "Relative or absolute file path"},
+            "start_line": {"type": "integer", "description": "1-based start line (default 1)"},
+            "end_line": {"type": "integer", "description": "1-based inclusive end line (default 200)"},
+        },
+        ["path"],
+    ),
+    _fn_schema(
+        "read",
+        "Read an entire small text file and register its hash for safe editing.",
+        {"path": {"type": "string"}},
+        ["path"],
+    ),
+    _fn_schema(
+        "edit",
+        "Replace exact text in a previously read file. Fails loudly if text is missing or ambiguous; returns unified diff.",
+        {
+            "path": {"type": "string"},
+            "old": {"type": "string", "description": "Exact existing block to replace (include surrounding context)"},
+            "new": {"type": "string", "description": "Replacement text"},
+            "occurrence": {"type": "string", "description": "'unique' (default, safest), 'all', or integer count"},
+        },
+        ["path", "old", "new"],
+    ),
+    _fn_schema(
+        "write",
+        "Create a new file or overwrite an existing file with full contents.",
+        {"path": {"type": "string"}, "content": {"type": "string"}},
+        ["path", "content"],
+    ),
+    _fn_schema(
+        "append",
+        "Append text to the end of a file.",
+        {"path": {"type": "string"}, "content": {"type": "string"}},
+        ["path", "content"],
+    ),
+    _fn_schema(
+        "list",
+        "List directory entries (folders end with '/').",
+        {"path": {"type": "string", "description": "Directory path (default '.')"}},
+    ),
+    _fn_schema(
+        "mkdir",
+        "Create a directory (with parents).",
+        {"path": {"type": "string"}},
+        ["path"],
+    ),
+    _fn_schema(
+        "find_files",
+        "Recursively find files matching a glob or substring (skips .git, __pycache__, node_modules, AGENT_RUNS).",
+        {
+            "pattern": {"type": "string", "description": "Glob like '*.py' or substring"},
+            "path": {"type": "string", "description": "Root directory (default '.')"},
+            "max_results": {"type": "integer"},
+        },
+        ["pattern"],
+    ),
+    _fn_schema(
+        "grep_search",
+        "Search codebase files with regex or literal pattern, returning file:line: snippet matches.",
+        {
+            "pattern": {"type": "string"},
+            "path": {"type": "string", "description": "Directory or file (default '.')"},
+            "file_glob": {"type": "string", "description": "Filename glob filter (default '*')"},
+            "max_matches": {"type": "integer"},
+        },
+        ["pattern"],
+    ),
+    _fn_schema("git_status", "Inspect git branch and modified/untracked files in the workspace.", {}),
+    _fn_schema(
+        "git_diff",
+        "Inspect unstaged unified git diff in the workspace (optionally for one file path).",
+        {"path": {"type": "string"}},
+    ),
+    _fn_schema(
+        "run_shell_command",
+        "Execute a shell command in the workspace (subject to user permission gates).",
+        {
+            "cmd": {"type": "string"},
+            "timeout": {"type": "integer", "description": "Command timeout in seconds (5-300, default 60)"},
+        },
+        ["cmd"],
+    ),
+    _fn_schema(
+        "run_python_script",
+        "Execute a Python script inside the workspace and return stdout/stderr/return code.",
+        {"path": {"type": "string"}, "timeout": {"type": "integer"}},
+        ["path"],
+    ),
+    _fn_schema(
+        "web_search",
+        "Search web/news for current technical info or docs.",
+        {"query": {"type": "string"}, "num_results": {"type": "string"}},
+        ["query"],
+    ),
+    _fn_schema(
+        "web_fetch_txt",
+        "Fetch clean text content from a URL.",
+        {"url": {"type": "string"}, "max_chars": {"type": "string"}},
+        ["url"],
+    ),
+    _fn_schema(
+        "skill_search",
+        "Search verified remote skill repositories (Anthropic, Google, OpenAI) for SKILL.md files.",
+        {"query": {"type": "string"}},
+    ),
+    _fn_schema(
+        "skill_download",
+        "Download a verified SKILL.md into SKILLS/ (asks user permission first).",
+        {"url_or_name": {"type": "string"}},
+        ["url_or_name"],
+    ),
+    _fn_schema("timestamp", "Return current local date and time.", {}),
+    _fn_schema(
+        "finish",
+        "Signal task completion. Triggers mechanical verification (syntax/diff/audit) before exiting.",
+        {"summary": {"type": "string", "description": "Concise grounded summary of what was verified and completed"}},
+        ["summary"],
+    ),
+]
+
+
 if __name__ == "__main__":
     t = Tools()
     try:
@@ -685,4 +1281,3 @@ if __name__ == "__main__":
         print(fn(*sys.argv[2:]))
     except Exception as e:
         print(f"Error: {e}")
-
