@@ -49,21 +49,36 @@ def get_deepinfra_api_key_from_netrc() -> str:
     return get_api_key_from_netrc(("api.deepinfra.com", "deepinfra.com", "deepinfra"))
 
 
+def get_deepseek_api_key_from_netrc() -> str:
+    return get_api_key_from_netrc(("api.deepseek.com", "deepseek.com", "deepseek"))
+
+
 def resolve_llm_provider(provider_override: str = "", model_override: str = "") -> dict[str, str]:
-    """Select active OpenAI-compatible provider (DeepInfra or OpenRouter) without exposing secrets."""
+    """Select active OpenAI-compatible provider (DeepSeek, DeepInfra, or OpenRouter) without exposing secrets."""
     prov = (provider_override or os.getenv("LLM_PROVIDER", "")).strip().lower()
     model = (model_override or os.getenv("MODEL_NAME", "")).strip()
+    ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip() or get_deepseek_api_key_from_netrc()
     di_key = os.getenv("DEEPINFRA_API_KEY", "").strip() or get_deepinfra_api_key_from_netrc()
     or_key = os.getenv("OPENROUTER_API_KEY", "").strip() or get_openrouter_api_key_from_netrc()
 
     if not prov:
-        if di_key and (not or_key or model.startswith("deepseek-ai/")):
+        if ds_key and (model in ("", "deepseek-flash", "deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro") or not di_key):
+            prov = "deepseek"
+        elif di_key and (not or_key or model.startswith("deepseek-ai/")):
             prov = "deepinfra"
         elif or_key:
             prov = "openrouter"
         else:
             prov = "deepinfra"
 
+    if prov == "deepseek":
+        base = os.getenv("DEEPSEEK_URL", "https://api.deepseek.com/v1").rstrip("/")
+        return {
+            "provider": "deepseek",
+            "url": f"{base}/chat/completions" if not base.endswith("/chat/completions") else base,
+            "api_key": ds_key,
+            "model": model or "deepseek-flash",
+        }
     if prov == "deepinfra":
         base = os.getenv("DEEPINFRA_URL", "https://api.deepinfra.com/v1/openai").rstrip("/")
         return {
@@ -396,25 +411,182 @@ class SkillRegistry:
 # ==========================================
 # IN-PROCESS TOOL RUNTIME (v3.0 CODEX + ANTIGRAVITY CORE)
 # ==========================================
+MUTATING_TOOLS = frozenset({
+    "write", "append", "edit", "mkdir",
+    "run_shell_command", "run_shell_script", "run_python_script", "skill_download",
+})
+
+
+def _pick_default_docker_image() -> str:
+    env_img = os.getenv("MINIK_DOCKER_IMAGE", "").strip()
+    if env_img:
+        return env_img
+    for candidate in ("minik-ajan:base", "minik-harness-base:latest", "python:3.12-slim"):
+        try:
+            r = subprocess.run(["docker", "image", "inspect", candidate], capture_output=True, timeout=5)
+            if r.returncode == 0:
+                return candidate
+        except Exception:
+            break
+    return "python:3.12-slim"
+
+
+def docker_available() -> bool:
+    try:
+        r = subprocess.run(["docker", "info"], capture_output=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 class ToolRuntime:
+    """
+    Dual-mode in-process tool runtime:
+      - execution_mode='docker' (DEFAULT): executes shell/python inside a persistent isolated Docker container
+        with ONLY workspace_dir bind-mounted at /workspace (host API keys never enter the container).
+      - execution_mode='folder': executes strictly contained to workspace_dir on host (zero Docker needed).
+      - agent_mode='edit'|'plan': mechanical read-only gate blocking all MUTATING_TOOLS in /plan mode.
+      - permission_policy='auto'|'ask'|'strict': explicit permission profile inherited cleanly by team members.
+    """
+
     def __init__(
         self,
         workspace_dir: str | Path | None = None,
         strict_read_before_edit: bool | None = None,
         extra_skill_dirs: list[Path] | None = None,
+        execution_mode: str | None = None,
+        agent_mode: str = "edit",
+        permission_policy: str | None = None,
+        permission_dir: str | Path | None = None,
+        docker_image: str = "",
+        container_name: str | None = None,
+        allow_folder_fallback: bool | None = None,
     ):
         self.workspace_dir = Path(workspace_dir or SANDBOX_DIR).resolve()
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.permission_dir = Path(permission_dir or self.workspace_dir).resolve()
+        self.permission_dir.mkdir(parents=True, exist_ok=True)
         self.strict_read_before_edit = (
             STRICT_READ_BEFORE_EDIT if strict_read_before_edit is None else strict_read_before_edit
         )
+        req_exec = (execution_mode or os.getenv("AGENT_EXEC_MODE", "docker")).strip().lower()
+        self.execution_mode = req_exec if req_exec in ("docker", "folder") else "docker"
+        self.agent_mode = agent_mode if agent_mode in ("edit", "plan") else "edit"
+        default_perm = "auto" if os.getenv("PERMISSION_MODE", "").lower() == "auto_approve" else "ask"
+        req_perm = (permission_policy or os.getenv("AGENT_PERMISSION_POLICY", default_perm)).strip().lower()
+        self.permission_policy = req_perm if req_perm in ("auto", "ask", "strict") else "ask"
+        self.docker_image = docker_image or _pick_default_docker_image()
+        self.container_name: str | None = container_name
+        self._owns_container: bool = container_name is None
+        self.allow_folder_fallback = (
+            (os.getenv("ALLOW_FOLDER_FALLBACK", "0") == "1")
+            if allow_folder_fallback is None
+            else allow_folder_fallback
+        )
+        self.fallback_notice: str = ""
         self.read_hashes: dict[str, str] = {}
         self.modified_files: list[str] = []
         self.redactions_count: int = 0
         self.tool_stats: list[dict[str, Any]] = []
         self.skills = SkillRegistry(self.workspace_dir, extra_dirs=extra_skill_dirs)
 
+    def ensure_docker_container(self) -> tuple[bool, str]:
+        """Start the persistent isolated Docker container for this workspace if not already running."""
+        if self.execution_mode != "docker":
+            return True, "folder_mode"
+        if self.container_name:
+            chk = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", self.container_name],
+                capture_output=True, text=True, timeout=5,
+            )
+            if chk.returncode == 0 and chk.stdout.strip() == "true":
+                return True, self.container_name
+        if not docker_available():
+            if self.allow_folder_fallback:
+                self.execution_mode = "folder"
+                self.fallback_notice = "Docker daemon unavailable; fell back to folder-contained mode."
+                return True, "folder_fallback"
+            return False, (
+                "ERROR: Docker mode is default but Docker daemon is unavailable. "
+                "Start Docker or switch to folder mode (--mode folder or /folder)."
+            )
+        cname = self.container_name or f"minik-ajan-{uuid.uuid4().hex[:8]}"
+        cmd = [
+            "docker", "run", "-d", "--rm",
+            "--name", cname,
+            "-v", f"{self.workspace_dir}:/workspace",
+            "-w", "/workspace",
+            "--memory", os.getenv("MINIK_DOCKER_MEM", "2g"),
+            "--cpus", os.getenv("MINIK_DOCKER_CPUS", "2"),
+            self.docker_image,
+            "sleep", "infinity",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "docker run failed").strip()
+            if self.allow_folder_fallback:
+                self.execution_mode = "folder"
+                self.fallback_notice = f"Docker start failed ({err[:120]}); fell back to folder mode."
+                return True, "folder_fallback"
+            return False, f"ERROR: Failed starting Docker container ({self.docker_image}): {err}"
+        self.container_name = cname
+        self._owns_container = True
+        return True, cname
+
+    def close(self) -> None:
+        """Stop and remove the workspace Docker container if this runtime owns it."""
+        if self.container_name and self._owns_container:
+            try:
+                subprocess.run(["docker", "rm", "-f", self.container_name], capture_output=True, timeout=15)
+            except Exception:
+                pass
+            self.container_name = None
+
+    def set_execution_mode(self, mode: str) -> str:
+        m = mode.strip().lower()
+        if m not in ("docker", "folder"):
+            return f"ERROR: Unknown mode '{mode}'. Use 'docker' or 'folder'."
+        if m == self.execution_mode:
+            return f"Already in {m} mode."
+        if m == "folder":
+            self.close()
+            self.execution_mode = "folder"
+            return f"Switched to folder-contained mode ({self.workspace_dir})."
+        self.execution_mode = "docker"
+        ok, info = self.ensure_docker_container()
+        if not ok:
+            self.execution_mode = "folder"
+            return info
+        return f"Switched to Docker container mode ({info}, image={self.docker_image}, mount=/workspace)."
+
+    def _to_container_path(self, target: Path) -> str:
+        try:
+            rel = target.resolve().relative_to(self.workspace_dir)
+            return f"/workspace/{rel.as_posix()}" if str(rel) != "." else "/workspace"
+        except Exception:
+            return "/workspace"
+
+    def _check_permission(self, category: str, details: str, requires_sudo: bool = False) -> tuple[bool, str]:
+        """Enforce runtime permission_policy ('auto'|'ask'|'strict'); team members inherit this gate."""
+        if self.permission_policy == "auto":
+            if requires_sudo and self.execution_mode == "folder" and ASK_SUDO:
+                return request_user_permission(category, details, requires_sudo=True, sandbox_dir=self.permission_dir)
+            return True, ""
+        if self.permission_policy == "ask":
+            if category in ("FILE_WRITE", "FILE_EDIT", "FILE_MKDIR") and not requires_sudo:
+                return True, ""
+            return request_user_permission(category, details, requires_sudo=requires_sudo, sandbox_dir=self.permission_dir)
+        # strict: ask on every mutating action & shell execution
+        return request_user_permission(category, details, requires_sudo=requires_sudo, sandbox_dir=self.permission_dir)
+
     def _resolve(self, raw_path: str, action: str) -> tuple[bool, Path | str]:
-        return resolve_sandbox_path(raw_path, action_name=action, sandbox_dir=self.workspace_dir)
+        # Translate /workspace/... convenience paths seamlessly when in Docker mode
+        cleaned = str(raw_path or "").strip()
+        if cleaned == "/workspace":
+            cleaned = "."
+        elif cleaned.startswith("/workspace/"):
+            cleaned = cleaned[len("/workspace/"):]
+        return resolve_sandbox_path(cleaned, action_name=action, sandbox_dir=self.workspace_dir)
 
     def _record_read(self, target: Path) -> None:
         try:
@@ -429,11 +601,28 @@ class ToolRuntime:
             self.modified_files.append(rel)
 
     def dispatch(self, name: str, arguments: dict[str, Any] | list[Any]) -> tuple[str, float]:
-        """Dispatch tool call with dict (native) or list (legacy) args; returns (output, elapsed_ms)."""
+        """Dispatch tool call with mechanical /plan gate, permission checks, and secret redaction."""
         t0 = time.perf_counter()
         fn = getattr(self, name, None)
-        if fn is None or name.startswith("_") or name == "dispatch" or not callable(fn):
+        if fn is None or name.startswith("_") or name in ("dispatch", "close", "ensure_docker_container", "set_execution_mode") or not callable(fn):
             return f"ERROR: Unknown tool '{name}'.", (time.perf_counter() - t0) * 1000.0
+
+        # Mechanical Plan-Mode read-only enforcement
+        if self.agent_mode == "plan" and name in MUTATING_TOOLS:
+            out_str = (
+                f"BLOCKED (PLAN MODE): Tool '{name}' is disabled in read-only /plan mode. "
+                "Inspect and plan only; ask the user to switch to /edit to make changes."
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.tool_stats.append({"tool": name, "elapsed_ms": round(elapsed_ms, 1), "blocked": "plan_mode"})
+            return out_str, elapsed_ms
+
+        # Strict-mode file mutation permission check
+        if self.permission_policy == "strict" and name in ("write", "append", "edit", "mkdir"):
+            ok_p, _ = self._check_permission("FILE_WRITE", f"{name}: {json.dumps(arguments, default=str)[:180]}")
+            if not ok_p:
+                return f"PERMISSION_DENIED: User rejected {name}.", (time.perf_counter() - t0) * 1000.0
+
         try:
             if isinstance(arguments, dict):
                 out = fn(**arguments)
@@ -859,10 +1048,24 @@ class ToolRuntime:
             t_sec = 60
         try:
             needs_sudo = any(tok in f" {cmd} " for tok in (" sudo ", " su ", " pkexec ", " apt ", " apt-get ", " pacman ", " systemctl "))
-            if needs_sudo and ASK_SUDO:
-                ok, sudo_pw = request_user_permission(
-                    "SUDO_COMMAND", f"run_shell_command: {cmd}", requires_sudo=True, sandbox_dir=self.workspace_dir
-                )
+            if self.execution_mode == "docker":
+                if self.permission_policy in ("ask", "strict"):
+                    ok, _ = self._check_permission("DOCKER_EXEC", f"docker exec: {cmd}")
+                    if not ok:
+                        return "PERMISSION_DENIED: User rejected container command."
+                ok_c, info = self.ensure_docker_container()
+                if not ok_c:
+                    return info
+                if self.execution_mode == "docker" and self.container_name:
+                    res = subprocess.run(
+                        ["docker", "exec", "-w", "/workspace", self.container_name, "bash", "-lc", cmd],
+                        text=True, capture_output=True, timeout=t_sec,
+                    )
+                    return f"[docker:{self.container_name}]\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}\nReturn Code: {res.returncode}"
+
+            # Folder-contained host execution
+            if needs_sudo:
+                ok, sudo_pw = self._check_permission("SUDO_COMMAND", f"run_shell_command: {cmd}", requires_sudo=True)
                 if not ok:
                     return "PERMISSION_DENIED: User rejected sudo command."
                 if sudo_pw and "sudo " in cmd and "sudo -S" not in cmd:
@@ -871,8 +1074,8 @@ class ToolRuntime:
                         cmd, shell=True, input=sudo_pw + "\n", text=True, capture_output=True, cwd=str(self.workspace_dir), timeout=t_sec
                     )
                     return f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}\nReturn Code: {res.returncode}"
-            elif ASK_BINARY_EXEC:
-                ok, _ = request_user_permission("BINARY_COMMAND", f"run_shell_command: {cmd}", sandbox_dir=self.workspace_dir)
+            elif self.permission_policy in ("ask", "strict") and ASK_BINARY_EXEC:
+                ok, _ = self._check_permission("BINARY_COMMAND", f"run_shell_command: {cmd}")
                 if not ok:
                     return "PERMISSION_DENIED: User rejected shell command."
 
@@ -887,17 +1090,24 @@ class ToolRuntime:
         ok, target = self._resolve(path, "run_shell_script")
         if not ok:
             return str(target)
-        return self.run_shell_command(f"bash {target}", timeout=timeout)
+        exec_path = self._to_container_path(target) if self.execution_mode == "docker" else str(target)
+        return self.run_shell_command(f"bash {exec_path}", timeout=timeout)
 
     def run_python_script(self, path: str, timeout: int | str = 60) -> str:
         ok, target = self._resolve(path, "run_python_script")
         if not ok:
             return str(target)
+        if self.execution_mode == "docker":
+            return self.run_shell_command(f"python3 {self._to_container_path(target)}", timeout=timeout)
         try:
             t_sec = max(5, min(300, int(timeout)))
         except ValueError:
             t_sec = 60
         try:
+            if self.permission_policy in ("ask", "strict") and ASK_BINARY_EXEC:
+                ok_p, _ = self._check_permission("PYTHON_EXEC", f"run_python_script: {path}")
+                if not ok_p:
+                    return "PERMISSION_DENIED: User rejected python script execution."
             res = subprocess.run(
                 [sys.executable, str(target)], text=True, capture_output=True, cwd=str(self.workspace_dir), timeout=t_sec
             )
