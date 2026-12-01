@@ -321,7 +321,7 @@ details.tool pre { margin:8px 0 0; padding:8px; background:var(--bg); border-rad
 .chip { padding:2px 8px; border-radius:999px; border:1px solid var(--bd); background:var(--bg); color:var(--tx); font-size:11px; cursor:pointer; font-family:ui-monospace,monospace; }
 .chip:hover { border-color:var(--acc); color:var(--acc); }
 .input-row { display:flex; gap:8px; align-items:flex-end; }
-textarea#prompt { flex:1; resize:none; min-height:46px; max-height:180px; padding:11px 13px; border:1px solid var(--bd); border-radius:10px; background:var(--bg); color:var(--tx); font:inherit; }
+textarea#prompt { flex:1; resize:vertical; field-sizing:content; min-height:54px; max-height:280px; overflow-y:auto; padding:11px 13px; border:1px solid var(--bd); border-radius:10px; background:var(--bg); color:var(--tx); font:inherit; line-height:1.45; }
 aside.right { width:320px; background:var(--panel); border-left:1px solid var(--bd); padding:12px; overflow-y:auto; display:none; flex-direction:column; gap:12px; font-size:12px; }
 aside.right.open { display:flex; }
 aside.right h4 { margin:0 0 6px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--mut); display:flex; justify-content:space-between; align-items:center; }
@@ -608,7 +608,7 @@ async function sendText(txt) {
   const text = (txt ?? $('prompt').value).trim();
   if (!text) return;
   if (!activeId) await createChat();
-  $('prompt').value = '';
+  $('prompt').value = ''; autoGrowPrompt();
   await api(`/api/sessions/${activeId}/send`, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})
   });
@@ -636,6 +636,8 @@ $('authPass').addEventListener('keydown', e => { if (e.key === 'Enter') doAuth('
 $('btnLogout').onclick = async () => { await fetch('/api/auth/logout', {method:'POST'}); showAuth(); };
 $('btnNew').onclick = createChat;
 $('btnSend').onclick = () => sendText();
+function autoGrowPrompt() { const el = $('prompt'); el.style.height = 'auto'; el.style.height = Math.min(Math.max(el.scrollHeight, 54), 280) + 'px'; }
+$('prompt').addEventListener('input', autoGrowPrompt);
 $('prompt').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendText(); } });
 $('btnModeDocker').onclick = () => activeId ? sendText('/docker') : null;
 $('btnModeFolder').onclick = () => activeId ? sendText('/folder') : null;
