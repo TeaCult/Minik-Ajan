@@ -313,13 +313,21 @@ class AgentSession:
         allow_subagents: bool = True,
         container_name: str | None = None,
         title: str = "New Chat",
+        user_id: str = "local",
+        memory_file: Path | None = None,
+        context_limit_tokens: int = 25_000,
     ):
         self.session_id = session_id or f"chat_{uuid.uuid4().hex[:8]}"
+        self.user_id = re.sub(r"[^a-zA-Z0-9_-]", "", user_id or "local") or "local"
         self.workspace_dir = Path(workspace_dir).expanduser().resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         self.session_dir = Path(session_dir).expanduser().resolve() if session_dir else None
         if self.session_dir:
             self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.memory_file = Path(memory_file).expanduser().resolve() if memory_file else None
+        if self.memory_file:
+            self.memory_file.parent.mkdir(parents=True, exist_ok=True)
+        self.context_limit_tokens = max(2000, min(250_000, int(context_limit_tokens or 25_000)))
         self.title = title
         self.max_steps = max_steps
         self.allow_subagents = allow_subagents
@@ -362,6 +370,8 @@ class AgentSession:
                 self.runtime.execution_mode = st.get("execution_mode", self.runtime.execution_mode)
                 self.runtime.agent_mode = st.get("agent_mode", self.runtime.agent_mode)
                 self.runtime.permission_policy = st.get("permission_policy", self.runtime.permission_policy)
+                if st.get("context_limit_tokens"):
+                    self.context_limit_tokens = max(2000, min(250_000, int(st["context_limit_tokens"])))
                 if isinstance(st.get("usage_totals"), dict):
                     self.usage_totals.update(st["usage_totals"])
                 for sk in st.get("pinned_skills") or []:
@@ -381,10 +391,14 @@ class AgentSession:
         if not self.session_dir:
             return
         self.usage_totals["redactions_count"] = self.runtime.redactions_count
+        cur_ctx_tokens = _messages_char_len(self.messages) // 4
         state = {
             "id": self.session_id,
+            "user_id": self.user_id,
             "title": self.title,
             "workspace_dir": str(self.workspace_dir),
+            "context_limit_tokens": self.context_limit_tokens,
+            "context_est_tokens": cur_ctx_tokens,
             "execution_mode": self.runtime.execution_mode,
             "container_name": self.runtime.container_name,
             "agent_mode": self.runtime.agent_mode,
@@ -439,9 +453,47 @@ class AgentSession:
             f"Permission policy: {self.runtime.permission_policy}",
             skill_idx,
         ]
+        mem_txt = self.read_user_memory()
+        if mem_txt:
+            parts.append(f"USER LONG-TERM MEMORY (user={self.user_id}, persists across chats):\n{mem_txt[:4000]}")
         if pinned:
             parts.append(pinned)
         return "\n\n".join(parts)
+
+    def read_user_memory(self) -> str:
+        if not self.memory_file or not self.memory_file.exists():
+            return ""
+        try:
+            return self.memory_file.read_text(encoding="utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+
+    def append_user_memory(self, note: str) -> str:
+        if not self.memory_file:
+            return "User memory file is not configured for this session."
+        clean = note.strip()
+        if not clean:
+            return "Usage: /remember <preference or fact to save across chats>"
+        existing = self.read_user_memory()
+        ts = time.strftime("%Y-%m-%d")
+        line = f"- [{ts}] {clean}"
+        updated = (existing + "\n" + line).strip() + "\n"
+        self.memory_file.write_text(updated, encoding="utf-8")
+        self._refresh_system_message()
+        return f"Saved to `{self.user_id}` long-term memory: {clean}"
+
+    def forget_user_memory(self, query: str) -> str:
+        if not self.memory_file or not self.memory_file.exists():
+            return "No saved user memory yet."
+        q = query.strip().lower()
+        if not q:
+            return "Usage: /forget <keyword>"
+        lines = self.memory_file.read_text(encoding="utf-8").splitlines()
+        kept = [ln for ln in lines if q not in ln.lower()]
+        removed = len(lines) - len(kept)
+        self.memory_file.write_text(("\n".join(kept).strip() + "\n") if kept else "", encoding="utf-8")
+        self._refresh_system_message()
+        return f"Removed {removed} matching memory line(s) for `{self.user_id}`."
 
     def _refresh_system_message(self, sample_text: str = "") -> None:
         sys_msg = {"role": "system", "content": self._build_system_prompt(sample_text)}
@@ -476,6 +528,9 @@ class AgentSession:
             max_steps=min(max(3, int(max_steps)), 20),
             allow_subagents=False,
             container_name=self.runtime.container_name,  # share live Docker container safely!
+            user_id=self.user_id,
+            memory_file=self.memory_file,
+            context_limit_tokens=self.context_limit_tokens,
         )
         # Share parent's permission_dir so interactive approve/deny prompts route to the active user UI/CLI!
         sub.runtime.permission_dir = self.runtime.permission_dir
@@ -588,7 +643,7 @@ class AgentSession:
             msg = (
                 "Slash commands: `/plan` (read-only), `/edit` (full), `/docker` (default container), `/folder` (local folder), "
                 "`/compact` (shrink context), `/new` (fresh thread), `/learn <name> [notes]` (save SKILL.md), "
-                "`/permissions [auto|ask|strict]`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
+                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
                 f"Available skills: {', '.join('/' + s for s in skills) or '(none)'}"
             )
             self.emit("slash", msg)
@@ -645,6 +700,36 @@ class AgentSession:
             self.emit("slash", msg)
             return True, {"status": "completed", "summary": msg}
 
+        if cmd == "limit":
+            if not rest:
+                msg = f"Auto-compact context window limit: **{self.context_limit_tokens:,} tokens** (~{self.context_limit_tokens*4:,} chars). Set with `/limit <tokens>`."
+            else:
+                try:
+                    val = max(2000, min(250_000, int(rest.replace(",", "").replace("k", "000").replace("K", "000"))))
+                    self.context_limit_tokens = val
+                    self._save_state()
+                    msg = f"Auto-compact context limit updated to **{val:,} tokens** (~{val*4:,} chars)."
+                except ValueError:
+                    msg = "Usage: `/limit 25000` (between 2,000 and 250,000 tokens)."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "remember":
+            msg = self.append_user_memory(rest)
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "memory":
+            mem = self.read_user_memory()
+            msg = f"**Long-Term Memory ({self.user_id}):**\n{mem or '(empty — use `/remember <note>` to save)'}"
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "forget":
+            msg = self.forget_user_memory(rest)
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
         if cmd == "compact":
             before_n, before_c = len(self.messages), _messages_char_len(self.messages)
             self.messages = compact_messages(self.messages, self.runtime, keep_recent=6)
@@ -690,7 +775,7 @@ class AgentSession:
         return True, {"status": "completed", "summary": msg}
 
     # ---- Core Conversational + Tool Execution Turn ----
-    def send(self, user_text: str, workmem_chars: int = 100_000, max_tool_chars: int = 14_000) -> dict[str, Any]:
+    def send(self, user_text: str, workmem_chars: int | None = None, max_tool_chars: int = 14_000) -> dict[str, Any]:
         handled, slash_res = self.handle_slash_command(user_text)
         if handled and slash_res is not None:
             return slash_res
@@ -719,7 +804,8 @@ class AgentSession:
                     pinned_count = len(self.runtime.skills.pinned)
                     self._refresh_system_message(user_text)
 
-                if _messages_char_len(self.messages) > workmem_chars:
+                eff_limit_chars = workmem_chars if workmem_chars is not None else (self.context_limit_tokens * 4)
+                if _messages_char_len(self.messages) > eff_limit_chars:
                     before = len(self.messages)
                     self.messages = compact_messages(self.messages, self.runtime)
                     if len(self.messages) < before:
