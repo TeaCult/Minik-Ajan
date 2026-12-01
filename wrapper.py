@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -287,6 +288,62 @@ def verify_before_finish(runtime: ToolRuntime) -> tuple[bool, str, list[str]]:
     return True, (f"py_compile OK ({len(compiled)} file(s))" if compiled else "no modified .py files"), compiled
 
 
+def audit_goal_achievement(
+    user_text: str,
+    summary: str,
+    tool_trace: list[dict[str, Any]],
+    runtime: ToolRuntime,
+    cfg: dict[str, str],
+) -> tuple[bool, str, dict[str, Any]]:
+    """
+    Layer-2 Goal-Achievement Double-Check: independently audits whether the user's request
+    was genuinely achieved and verified by actual tool evidence before accepting completion.
+    Returns (achieved, note, usage_dict). Fails open cleanly on transient network errors.
+    """
+    trace_lines = [
+        f"- step {t['step']}: {t['tool']} ({t['out_chars']}c, err={t['error']})"
+        for t in tool_trace[-20:]
+    ]
+    diff_preview = ""
+    try:
+        r = subprocess.run(["git", "diff", "--stat"], cwd=str(runtime.workspace_dir), text=True, capture_output=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            diff_preview = r.stdout.strip()[:1200]
+    except Exception:
+        pass
+
+    audit_prompt = (
+        "You are an independent strict verification auditor. Check whether the agent actually achieved "
+        "EVERY requirement of the user's request based ONLY on the real evidence below (not assumptions).\n"
+        "Respond with STRICT JSON ONLY: "
+        '{"achieved": true|false, "missing": "short description if false else empty", "next_check": "concrete verification/fix step if false else empty"}\n\n'
+        f"USER REQUEST:\n{user_text[:1500]}\n\n"
+        f"MODIFIED FILES: {runtime.modified_files}\n"
+        f"GIT DIFF STAT:\n{diff_preview or '(none / not a git repo)'}\n\n"
+        f"EXECUTED TOOLS ({len(tool_trace)} total):\n" + "\n".join(trace_lines) + "\n\n"
+        f"AGENT PROPOSED SUMMARY:\n{summary[:1500]}"
+    )
+    try:
+        resp, _ = call_llm(
+            [{"role": "user", "content": audit_prompt}],
+            [],
+            cfg,
+            max_tokens=512,
+            timeout=45,
+            temperature=0.0,
+        )
+        raw = (((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        m = re.search(r"\{.*\}", raw, flags=re.S)
+        obj = json.loads(m.group(0)) if m else {"achieved": True}
+        achieved = bool(obj.get("achieved", True))
+        missing = str(obj.get("missing") or "").strip()
+        nxt = str(obj.get("next_check") or "").strip()
+        note = "Goal double-check passed." if achieved else f"{missing}" + (f" Next: {nxt}" if nxt else "")
+        return achieved, note, (resp.get("usage") or {})
+    except Exception as exc:
+        return True, f"Goal double-check skipped ({type(exc).__name__}).", {}
+
+
 # ==========================================
 # PERSISTENT MULTI-TURN AGENT SESSION
 # ==========================================
@@ -318,6 +375,7 @@ class AgentSession:
         user_id: str = "local",
         memory_file: Path | None = None,
         context_limit_tokens: int = 25_000,
+        double_check: bool = True,
     ):
         self.session_id = session_id or f"chat_{uuid.uuid4().hex[:8]}"
         self.user_id = re.sub(r"[^a-zA-Z0-9_-]", "", user_id or "local") or "local"
@@ -330,6 +388,7 @@ class AgentSession:
         if self.memory_file:
             self.memory_file.parent.mkdir(parents=True, exist_ok=True)
         self.context_limit_tokens = max(2000, min(250_000, int(context_limit_tokens or 25_000)))
+        self.double_check: bool = bool(double_check)
         self.title = title
         self.max_steps = max_steps
         self.allow_subagents = allow_subagents
@@ -376,6 +435,8 @@ class AgentSession:
                     self.context_limit_tokens = max(2000, min(250_000, int(st["context_limit_tokens"])))
                 if st.get("max_steps"):
                     self.max_steps = max(3, min(200, int(st["max_steps"])))
+                if "double_check" in st:
+                    self.double_check = bool(st["double_check"])
                 if isinstance(st.get("usage_totals"), dict):
                     self.usage_totals.update(st["usage_totals"])
                 for sk in st.get("pinned_skills") or []:
@@ -404,6 +465,8 @@ class AgentSession:
             "context_limit_tokens": self.context_limit_tokens,
             "context_est_tokens": cur_ctx_tokens,
             "max_steps": self.max_steps,
+            "double_check": self.double_check,
+            "has_payload": (self.workspace_dir / "PAYLOAD.zip").exists(),
             "execution_mode": self.runtime.execution_mode,
             "container_name": self.runtime.container_name,
             "agent_mode": self.runtime.agent_mode,
@@ -596,6 +659,46 @@ class AgentSession:
             self.status = "idle"
             self._save_state()
 
+    # ---- On-Demand Secret-Safe Report & ZIP Packaging (/pack only, never automatic) ----
+    def pack_deliverables(self, summary: str = "", zip_name: str = "PAYLOAD.zip") -> str:
+        """Write REPORT.md and pack clean workspace deliverables into PAYLOAD.zip on demand (excludes secrets/.git)."""
+        skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "SESSIONS", "AGENT_RUNS"}
+        skip_files = {".env", "config.env", ".netrc", ".auth_secret", "users.json"}
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", zip_name or "PAYLOAD.zip")
+        if not safe_name.endswith(".zip"):
+            safe_name += ".zip"
+        last_summary = summary.strip()
+        if not last_summary:
+            for m in reversed(self.messages):
+                if m.get("role") == "assistant" and m.get("content"):
+                    last_summary = str(m["content"]).strip()
+                    break
+        report_path = self.workspace_dir / "REPORT.md"
+        report_md = (
+            f"# Minik-Ajan Report — {self.title}\n\n"
+            f"- **Session:** `{self.session_id}` | **Model:** `{self.cfg['provider']}/{self.cfg['model']}`\n"
+            f"- **Mode:** `{self.runtime.execution_mode}` / `{self.runtime.agent_mode}` | **Tokens:** `{self.usage_totals['total_tokens']}` | **Cost:** `${self.usage_totals['estimated_cost_usd']:.5f}`\n"
+            f"- **Modified Files:** `{self.runtime.modified_files or ['(none)']}`\n\n"
+            f"## Summary\n\n{last_summary or '(no summary yet)'}\n"
+        )
+        report_path.write_text(report_md, encoding="utf-8")
+
+        zip_path = self.workspace_dir / safe_name
+        packed = 0
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fp in sorted(self.workspace_dir.rglob("*")):
+                if not fp.is_file() or fp == zip_path:
+                    continue
+                rel = fp.relative_to(self.workspace_dir)
+                if any(part in skip_dirs for part in rel.parts):
+                    continue
+                if fp.name in skip_files or fp.suffix.lower() in (".key", ".pem", ".p12", ".zip"):
+                    continue
+                zf.write(fp, rel.as_posix())
+                packed += 1
+        self._save_state()
+        return f"Packed `REPORT.md` + {packed} clean file(s) into `{safe_name}` (secrets & `.git` excluded)."
+
     # ---- /learn Skill Distillation ----
     def run_learn(self, arg_str: str) -> str:
         parts = arg_str.strip().split(None, 1)
@@ -648,7 +751,7 @@ class AgentSession:
             msg = (
                 "Slash commands: `/plan` (read-only), `/edit` (full), `/docker` (default container), `/folder` (local folder), "
                 "`/compact` (shrink context), `/new` (fresh thread), `/learn <name> [notes]` (save SKILL.md), "
-                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
+                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/verify [on|off]`, `/pack`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
                 f"Available skills: {', '.join('/' + s for s in skills) or '(none)'}"
             )
             self.emit("slash", msg)
@@ -702,6 +805,25 @@ class AgentSession:
                 msg = f"Permission policy set to **{self.runtime.permission_policy}** (inherited by all `/teamwork` members)."
             else:
                 msg = "Invalid policy. Use `/permissions auto`, `/permissions ask`, or `/permissions strict`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "verify":
+            if not rest:
+                msg = f"Final goal double-check is **{'ON' if self.double_check else 'OFF'}**. Toggle with `/verify on` or `/verify off`."
+            elif rest.lower() in ("on", "true", "1"):
+                self.double_check = True; self._save_state()
+                msg = "Final goal-achievement double-check turned **ON**."
+            elif rest.lower() in ("off", "false", "0"):
+                self.double_check = False; self._save_state()
+                msg = "Final goal-achievement double-check turned **OFF**."
+            else:
+                msg = "Usage: `/verify on` or `/verify off`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "pack":
+            msg = self.pack_deliverables(zip_name=rest or "PAYLOAD.zip")
             self.emit("slash", msg)
             return True, {"status": "completed", "summary": msg}
 
@@ -873,6 +995,25 @@ class AgentSession:
 
                 # Clean direct conversational reply if no tool calls were requested
                 if not tool_calls:
+                    if tool_trace and self.double_check and self.allow_subagents and verify_rejections < 1:
+                        ok_v, v_note, verified_py = verify_before_finish(self.runtime)
+                        if not ok_v:
+                            verify_rejections += 1
+                            self.emit("progress", f"Mechanical check caught an error: {v_note}")
+                            self.messages.append({"role": "user", "content": f"SYSTEM DOUBLE-CHECK FAILED: {v_note}\nFix and verify before concluding."})
+                            continue
+                        ok_g, g_note, au = audit_goal_achievement(user_text, content, tool_trace, self.runtime, self.cfg)
+                        self.usage_totals["prompt_tokens"] += int(au.get("prompt_tokens") or 0)
+                        self.usage_totals["completion_tokens"] += int(au.get("completion_tokens") or 0)
+                        self.usage_totals["total_tokens"] += int(au.get("total_tokens") or 0)
+                        if au.get("estimated_cost") is not None:
+                            self.usage_totals["estimated_cost_usd"] = round(self.usage_totals["estimated_cost_usd"] + float(au["estimated_cost"]), 6)
+                        if not ok_g:
+                            verify_rejections += 1
+                            self.emit("progress", f"Double-check caught a gap before finishing: {g_note}")
+                            self.messages.append({"role": "user", "content": f"SYSTEM GOAL DOUBLE-CHECK: Task appears incomplete — {g_note}\nResolve or verify this now before concluding."})
+                            continue
+                        self.emit("system", f"Double-check OK: {g_note}")
                     final_status = "completed"
                     final_summary = content or "Done."
                     self.emit("assistant", final_summary, {"llm_ms": round(llm_ms, 1)})
@@ -902,13 +1043,29 @@ class AgentSession:
                             ok_v, v_note, verified_py = verify_before_finish(self.runtime)
                             if not ok_v and verify_rejections < 2:
                                 verify_rejections += 1
-                                self.emit("system", f"Verify gate rejected finish: {v_note}")
+                                self.emit("progress", f"Mechanical verify rejected finish: {v_note}")
                                 self.messages.append({
                                     "role": "tool", "tool_call_id": call_id, "name": "finish",
                                     "content": f"ERROR: {v_note}\nFix syntax errors before finishing.",
                                 })
                                 self.usage_totals["failed_tool_calls"] += 1
                                 continue
+                            if tool_trace and self.double_check and self.allow_subagents and verify_rejections < 1:
+                                ok_g, g_note, au = audit_goal_achievement(user_text, req_summary, tool_trace, self.runtime, self.cfg)
+                                self.usage_totals["prompt_tokens"] += int(au.get("prompt_tokens") or 0)
+                                self.usage_totals["completion_tokens"] += int(au.get("completion_tokens") or 0)
+                                self.usage_totals["total_tokens"] += int(au.get("total_tokens") or 0)
+                                if au.get("estimated_cost") is not None:
+                                    self.usage_totals["estimated_cost_usd"] = round(self.usage_totals["estimated_cost_usd"] + float(au["estimated_cost"]), 6)
+                                if not ok_g:
+                                    verify_rejections += 1
+                                    self.emit("progress", f"Goal double-check rejected finish: {g_note}")
+                                    self.messages.append({
+                                        "role": "tool", "tool_call_id": call_id, "name": "finish",
+                                        "content": f"DOUBLE-CHECK FAILED: {g_note}\nFix or verify the missing requirement before calling finish.",
+                                    })
+                                    continue
+                                self.emit("system", f"Double-check OK: {g_note}")
                         final_status = req_status if req_status in ("completed", "failed", "blocked") else "completed"
                         final_summary = req_summary or content or "Completed."
                         self.messages.append({"role": "tool", "tool_call_id": call_id, "name": "finish", "content": f"Accepted ({final_status})."})

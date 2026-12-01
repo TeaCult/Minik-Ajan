@@ -408,6 +408,11 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         <input id="wsInput" placeholder="/path/to/repo">
       </div>
       <div class="set-row">
+        <button class="btn" id="btnVerifyToggle">Verify: ON</button>
+        <button class="btn" id="btnPackNow">Pack ZIP</button>
+      </div>
+      <a class="btn primary" id="btnDlPayload" href="#" style="display:none;text-align:center;text-decoration:none">Download PAYLOAD.zip</a>
+      <div class="set-row">
         <button class="btn" id="btnCompactNow">/compact</button>
         <button class="btn" id="btnToggleDrawer">Inspector & Memory</button>
       </div>
@@ -547,6 +552,9 @@ function renderState(st) {
   $('permSel').value = st.permission_policy || 'auto';
   if (document.activeElement !== $('ctxLimitInput')) $('ctxLimitInput').value = lim;
   if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps || 25;
+  const dc = st.double_check !== false;
+  $('btnVerifyToggle').textContent = dc ? 'Verify: ON' : 'Verify: OFF'; $('btnVerifyToggle').classList.toggle('active-pill', dc);
+  const dl = $('btnDlPayload'); dl.style.display = st.has_payload ? 'block' : 'none'; dl.href = `/api/sessions/${st.id}/payload`;
   $('ctxFill').style.width = pct + '%';
   $('ctxInfo').textContent = `${est.toLocaleString()} / ${lim.toLocaleString()} tok (${pct}% before auto-compact)`;
   renderSlashBar(st.available_skills);
@@ -668,6 +676,8 @@ $('btnAgentPlan').onclick = () => activeId ? sendText('/plan') : null;
 $('permSel').onchange = () => activeId && sendText('/permissions ' + $('permSel').value);
 $('btnSetLimit').onclick = () => activeId && sendText('/limit ' + $('ctxLimitInput').value);
 $('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInput').value);
+$('btnVerifyToggle').onclick = () => currentState && sendText(currentState.double_check === false ? '/verify on' : '/verify off');
+$('btnPackNow').onclick = () => activeId && sendText('/pack');
 $('btnCompactNow').onclick = () => activeId && sendText('/compact');
 $('btnToggleDrawer').onclick = () => { $('drawer').classList.toggle('open'); syncMeta(); loadMemory(); };
 $('btnSaveMem').onclick = async () => {
@@ -758,12 +768,28 @@ class MinikHandler(BaseHTTPRequestHandler):
         if path == "/api/sessions":
             return self._send_json(_list_sessions(user))
 
-        m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})(?:/(stream))?$", path)
+        m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})(?:/(stream|payload))?$", path)
         if m:
             sid, sub = m.group(1), m.group(2)
             sdir = _valid_user_sid(user, sid)
             if not sdir or not sdir.exists():
                 return self._send_json({"error": "session not found"}, 404)
+
+            if sub == "payload":
+                sp_f = sdir / "session_state.json"
+                st_p = json.loads(sp_f.read_text(encoding="utf-8")) if sp_f.exists() else {}
+                ws_p = Path(st_p.get("workspace_dir") or (RUNS_ROOT / user / sid)).resolve()
+                zp = ws_p / "PAYLOAD.zip"
+                if not zp.exists():
+                    return self._send_json({"error": "PAYLOAD.zip not generated yet (click Pack ZIP or run /pack)"}, 404)
+                raw_z = zp.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{sid}_PAYLOAD.zip"')
+                self.send_header("Content-Length", str(len(raw_z)))
+                self.end_headers()
+                self.wfile.write(raw_z)
+                return
 
             if sub == "stream":
                 offset = int((qs.get("offset") or ["0"])[0])
