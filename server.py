@@ -309,6 +309,9 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--bd); }
 .msg.slash, .msg.system { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--acc); font-size:12.5px; }
 .msg.team { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--ok); font-size:12.5px; }
+.msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); }
+.working-bar { display:none; align-items:center; gap:8px; max-width:1200px; width:calc(100% - 48px); margin:0 auto 6px; padding:6px 12px; border-radius:8px; background:var(--card); font-size:12px; color:var(--mut); }
+.working-bar.show { display:flex; }
 .msg.error { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #ef4444; font-size:12.5px; }
 details.tool { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:8px; padding:6px 10px; font-size:12px; }
 details.tool summary { cursor:pointer; color:var(--mut); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
@@ -410,6 +413,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 
   <div class="feed" id="feed"></div>
 
+  <div class="working-bar" id="workBar"><span class="dot"></span><span id="workText">Minik-Ajan is working...</span></div>
   <div class="perm-bar" id="permBar">
     <strong style="color:var(--warn)">Permission needed:</strong>
     <span id="permDetails" style="flex:1;font-family:monospace;font-size:12px"></span>
@@ -497,6 +501,8 @@ function renderEvent(ev) {
     feed.append(d);
   } else if (ev.type === 'usage') {
     feed.append(mk('div', 'msg system', `Telemetry: ${ev.text}`));
+  } else if (ev.type === 'progress') {
+    feed.append(mk('div', 'msg progress', `🔵 ${ev.text || ''}`));
   } else {
     feed.append(mk('div', `msg ${ev.type || 'system'}`, ev.text || ''));
   }
@@ -537,6 +543,9 @@ function renderState(st) {
   (st.pinned_skills || []).forEach(s => sl.append(mk('span', 'pill docker', s)));
   if (!(st.pinned_skills || []).length) sl.textContent = '(none pinned)';
   $('modFiles').textContent = `${st.workspace_dir || ''}\n` + ((st.modified_files || []).join('\n') || '(no modified files)');
+  const wb = $('workBar');
+  if (st.status === 'running') { wb.classList.add('show'); $('workText').textContent = `Minik-Ajan is working (${st.usage_totals?.tool_calls || 0} tool calls · ${st.usage_totals?.llm_calls || 0} LLM turns · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(4)})...`; }
+  else { wb.classList.remove('show'); }
 }
 
 async function refreshList() {

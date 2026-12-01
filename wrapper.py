@@ -115,7 +115,8 @@ Core principles:
 3. Follow Skills: if a skill in the Skill Index matches, call `load_skill` and obey it strictly.
 4. Verify mechanically: run real checks before claiming completion.
 5. Never hallucinate: if a target does not exist or a check fails, report honestly via `finish(status="failed"|"blocked")`.
-6. For simple conversational questions that need no tools, answer directly or via `finish(status="completed")`.
+6. Communicate live: before calling tools, include a concise 1-sentence progress update in `content` explaining what you are doing and why so the user sees live progress.
+7. For simple conversational questions that need no tools, answer directly or via `finish(status="completed")`.
 """
 
 SYSTEM_PROMPT_TR = """Sen Minik-Ajan v3, disiplinli ve gerçeklere dayalı otonom bir mühendislik asistanısın.
@@ -126,7 +127,8 @@ Temel ilkeler:
 3. Skill'lere uy: Skill Index'te uygun skill varsa `load_skill` çağır ve kurallarına kesin uy.
 4. Mekanik doğrulama yap: tamamlandı demeden önce gerçek komutlarla kontrol et.
 5. Asla uydurma: hedef yoksa veya doğrulama başarısızsa dürüstçe `finish(status="failed"|"blocked")` bildir.
-6. Araç gerektirmeyen kısa sohbet sorularını doğrudan yanıtla.
+6. Canlı iletişim kur: her araç çağrısından önce kullanıcıya ne yaptığını ve nedenini `content` içinde tek cümleyle bildir.
+7. Araç gerektirmeyen kısa sohbet sorularını doğrudan yanıtla.
 """
 
 
@@ -859,6 +861,16 @@ class AgentSession:
                     self.emit("assistant", final_summary, {"llm_ms": round(llm_ms, 1)})
                     break
 
+                # Emit live progress narration when the assistant explains its action alongside tool_calls
+                if content:
+                    self.emit("progress", content, {"step": step, "llm_ms": round(llm_ms, 1)})
+                else:
+                    rc = (msg.get("reasoning_content") or "").strip()
+                    if rc:
+                        first_line = next((ln.strip() for ln in rc.splitlines() if ln.strip()), "")[:180]
+                        if first_line:
+                            self.emit("progress", f"Step {step}: {first_line}", {"step": step, "llm_ms": round(llm_ms, 1)})
+
                 finished = False
                 for tc in tool_calls:
                     fn_obj = tc.get("function") or {}
@@ -925,6 +937,13 @@ class AgentSession:
 
                 if finished:
                     break
+            else:
+                # Reached max_steps without calling finish — always report clearly to the user!
+                self.emit(
+                    "assistant",
+                    f"Paused at step limit ({self.max_steps} steps). Modified files so far: {self.runtime.modified_files or '(none)'}. Reply `continue` to keep going.",
+                    {"status": "max_steps_reached"},
+                )
         finally:
             self.status = "idle"
             self._save_state()
