@@ -60,6 +60,8 @@ On a 20-task fixed-model pure-harness evaluation (`deepseek-ai/DeepSeek-V4.1-Fla
 
 *(Note: 20 synthetic harness tasks measure architectural efficiency and reliability rather than full leaderboard rankings; on a 5-task official Terminal-Bench 2.0 pilot, `minik-ajan-v3` passed `4/5` for `$0.045` total.)*
 
+👉 **Full per-task tables, reproducible Harbor generator (`benchmarks/`), and methodology:** see [`BENCHMARKS.md`](BENCHMARKS.md).
+
 ---
 
 ## 🚀 Quick Start / Hızlı Başlangıç
@@ -100,4 +102,4 @@ python3 orchestrator.py --mode folder --workspace /path/to/your/repo
 
 ## 📄 License / Lisans
 
-MIT License — see `LICENSE` (English) and `LISANS` (Türkçe).
+MIT License — applies to the entire repository including the agent core, Web UI, and the `benchmarks/` harness evaluation suite (see [`LICENSE`](LICENSE) / [`LISANS`](LISANS)). Retention of the copyright and MIT license notice is required for any reuse or benchmark derivatives.
