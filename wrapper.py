@@ -374,6 +374,8 @@ class AgentSession:
                 self.runtime.permission_policy = st.get("permission_policy", self.runtime.permission_policy)
                 if st.get("context_limit_tokens"):
                     self.context_limit_tokens = max(2000, min(250_000, int(st["context_limit_tokens"])))
+                if st.get("max_steps"):
+                    self.max_steps = max(3, min(200, int(st["max_steps"])))
                 if isinstance(st.get("usage_totals"), dict):
                     self.usage_totals.update(st["usage_totals"])
                 for sk in st.get("pinned_skills") or []:
@@ -401,6 +403,7 @@ class AgentSession:
             "workspace_dir": str(self.workspace_dir),
             "context_limit_tokens": self.context_limit_tokens,
             "context_est_tokens": cur_ctx_tokens,
+            "max_steps": self.max_steps,
             "execution_mode": self.runtime.execution_mode,
             "container_name": self.runtime.container_name,
             "agent_mode": self.runtime.agent_mode,
@@ -645,7 +648,7 @@ class AgentSession:
             msg = (
                 "Slash commands: `/plan` (read-only), `/edit` (full), `/docker` (default container), `/folder` (local folder), "
                 "`/compact` (shrink context), `/new` (fresh thread), `/learn <name> [notes]` (save SKILL.md), "
-                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
+                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
                 f"Available skills: {', '.join('/' + s for s in skills) or '(none)'}"
             )
             self.emit("slash", msg)
@@ -699,6 +702,20 @@ class AgentSession:
                 msg = f"Permission policy set to **{self.runtime.permission_policy}** (inherited by all `/teamwork` members)."
             else:
                 msg = "Invalid policy. Use `/permissions auto`, `/permissions ask`, or `/permissions strict`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "steps":
+            if not rest:
+                msg = f"Current max steps per turn: **{self.max_steps}**. Set with `/steps <3..200>`."
+            else:
+                try:
+                    val = max(3, min(200, int(rest.strip())))
+                    self.max_steps = val
+                    self._save_state()
+                    msg = f"Max steps per turn updated to **{val}**."
+                except ValueError:
+                    msg = "Usage: `/steps 50` (between 3 and 200)."
             self.emit("slash", msg)
             return True, {"status": "completed", "summary": msg}
 

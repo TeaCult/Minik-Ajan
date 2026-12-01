@@ -154,6 +154,7 @@ def _get_session(username: str, sid: str) -> AgentSession | None:
             user_id=username,
             memory_file=_user_memory_path(username),
             context_limit_tokens=int(st.get("context_limit_tokens") or 25_000),
+            max_steps=int(st.get("max_steps") or 25),
         )
         _SESSIONS[ck] = sess
         _SESSION_LOCKS.setdefault(ck, threading.Lock())
@@ -170,6 +171,7 @@ def _create_session(username: str, payload: dict[str, Any]) -> dict[str, Any]:
     agent_mode = str(payload.get("agent_mode") or "edit").lower()
     perm = str(payload.get("permission_policy") or "auto").lower()
     ctx_lim = max(2000, min(250_000, int(payload.get("context_limit_tokens") or 25_000)))
+    m_steps = max(3, min(200, int(payload.get("max_steps") or 25)))
     os.environ["INTERACTIVE_TTY"] = "0"
     sess = AgentSession(
         workspace_dir=ws,
@@ -182,6 +184,7 @@ def _create_session(username: str, payload: dict[str, Any]) -> dict[str, Any]:
         user_id=username,
         memory_file=_user_memory_path(username),
         context_limit_tokens=ctx_lim,
+        max_steps=m_steps,
     )
     ck = _cache_key(username, sid)
     with _CACHE_LOCK:
@@ -394,6 +397,13 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         <div id="ctxInfo" style="font-size:10.5px;color:var(--mut);margin-top:2px">0 / 25,000 tok</div>
       </div>
       <div>
+        <span class="set-label">Max Steps per Turn (stops & reports)</span>
+        <div style="display:flex;gap:5px">
+          <input id="maxStepsInput" type="number" min="3" max="200" step="5" value="25">
+          <button class="btn" id="btnSetSteps">Set</button>
+        </div>
+      </div>
+      <div>
         <span class="set-label">New Chat Workspace (optional)</span>
         <input id="wsInput" placeholder="/path/to/repo">
       </div>
@@ -536,6 +546,7 @@ function renderState(st) {
   $('btnAgentPlan').classList.toggle('active-pill', st.agent_mode === 'plan');
   $('permSel').value = st.permission_policy || 'auto';
   if (document.activeElement !== $('ctxLimitInput')) $('ctxLimitInput').value = lim;
+  if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps || 25;
   $('ctxFill').style.width = pct + '%';
   $('ctxInfo').textContent = `${est.toLocaleString()} / ${lim.toLocaleString()} tok (${pct}% before auto-compact)`;
   renderSlashBar(st.available_skills);
@@ -614,10 +625,11 @@ function updatePerm(p) {
 }
 
 async function sendText(txt) {
-  const text = (txt ?? $('prompt').value).trim();
+  const fromBox = (txt === undefined);
+  const text = (fromBox ? $('prompt').value : txt).trim();
   if (!text) return;
   if (!activeId) await createChat();
-  $('prompt').value = ''; autoGrowPrompt();
+  if (fromBox) { $('prompt').value = ''; autoGrowPrompt(); }
   await api(`/api/sessions/${activeId}/send`, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})
   });
@@ -632,7 +644,8 @@ async function createChat() {
       workspace: $('wsInput').value,
       execution_mode: currentState?.execution_mode || 'docker',
       permission_policy: $('permSel').value || 'auto',
-      context_limit_tokens: Number($('ctxLimitInput').value) || 25000
+      context_limit_tokens: Number($('ctxLimitInput').value) || 25000,
+      max_steps: Number($('maxStepsInput').value) || 25
     })
   });
   const st = await r.json();
@@ -654,6 +667,7 @@ $('btnAgentEdit').onclick = () => activeId ? sendText('/edit') : null;
 $('btnAgentPlan').onclick = () => activeId ? sendText('/plan') : null;
 $('permSel').onchange = () => activeId && sendText('/permissions ' + $('permSel').value);
 $('btnSetLimit').onclick = () => activeId && sendText('/limit ' + $('ctxLimitInput').value);
+$('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInput').value);
 $('btnCompactNow').onclick = () => activeId && sendText('/compact');
 $('btnToggleDrawer').onclick = () => { $('drawer').classList.toggle('open'); syncMeta(); loadMemory(); };
 $('btnSaveMem').onclick = async () => {
