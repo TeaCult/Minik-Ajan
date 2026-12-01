@@ -1,43 +1,64 @@
-# Minik-Ajan v2.0 (English & Türkçe)
+# Minik-Ajan v3.0 (English & Türkçe)
 
 ### 💡 Core Philosophy & Value Proposition / Temel Fikir ve Katma Değer
 
-**Why Minik-Ajan Exists (EN):** The core idea behind **Minik-Ajan** is to provide a fast, transparent, zero-boilerplate laboratory for **testing agentic hypotheses and custom memory structures** (`TASK_MEMORY.md`, `GLOBAL_MEMORY.md`, context compression, episodic-to-abstract memory synthesis, and self-auditing loops). Heavy frameworks (like LangChain or LangGraph) bury the prompt loop and memory state beneath layers of opaque abstractions; **Minik-Ajan** keeps the entire ReAct loop, planner, auditor, and memory pipeline exposed in clean, human-readable Python so researchers and engineers can wire in a new memory architecture or reasoning hypothesis in minutes and test it for pennies.
+**Why Minik-Ajan Exists (EN):** The core idea behind **Minik-Ajan** is to provide a fast, transparent, zero-boilerplate laboratory for **testing agentic hypotheses, slash-command workflows, and custom memory structures** (user-scoped `MEMORY.md`, pinned `SKILL.md` playbooks, context compaction, permission-inheriting `/teamwork` sub-agents, and mechanical self-verification). Heavy frameworks bury the agent loop beneath opaque abstractions; **Minik-Ajan v3.0** keeps the entire engine, dual-mode Docker/Folder runtime, CLI, and Antigravity-inspired Web UI inside **4 lean monolithic Python files (~3,300 LOC total, stdlib + `requests` + `PyYAML`)** so you can inspect every line, test new memory or harness ideas in minutes, and run real multi-step engineering tasks for pennies.
 
-**Neden Minik-Ajan? (TR):** **Minik-Ajan**'ın arkasındaki temel fikir ve asıl katma değer; **yeni ajan hipotezlerini ve bellek (memory) yapılarını** (`TASK_MEMORY.md`, `GLOBAL_MEMORY.md`, bağlam özetleme, epizodik/soyut bellek sentezi ve öz-denetim döngüleri) hızla denemek için şeffaf, yalın bir deney ortamı sunmaktır. Ağır kütüphanelerin (LangChain, LangGraph vb.) karmaşık soyutlamaları arasında kaybolmadan, tüm ReAct döngüsünü ve bellek akışını doğrudan sade Python kodu üzerinde görerek birkaç dakika içinde kendi bellek mimarinizi veya ajan hipotezinizi kurgulayıp kuruşlarla (`deepseek/deepseek-v4.1-flash` vb.) test edebilirsiniz.
-
----
-
-**Minik-Ajan v2.0** runs natively inside an isolated local directory sandbox (no Docker daemon required), includes a zero-dependency Web Control Center with color-coded logs and foldable `[OBSERVATION]` blocks, automatically switches between **English** and **Turkish** based on your prompt, and enforces user permission gates for binary execution, outside-sandbox access, `sudo` commands, and verified web skill (`SKILL.md`) downloads.
+**Neden Minik-Ajan? (TR):** **Minik-Ajan**'ın arkasındaki temel fikir; **yeni ajan hipotezlerini, bellek (memory) yapılarını ve yetenek (`SKILL.md`) akışlarını** şeffaf ve yalın bir deney ortamında hızla test etmektir. Ağır framework'lerin karmaşık soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, `/` komutlarını ve Web arayüzünü yalnızca **4 sade Python dosyasında** tutarak birkaç dakika içinde yeni ajan fikirleri geliştirip kuruşlarla (`DeepSeek-V4.1-Flash` vb.) gerçek görevlerde doğrulayabilirsiniz.
 
 ---
 
-## 📸 Example Runs & Screenshots / Örnek Çalışmalar ve Ekran Görüntüleri
+## 📸 Minik-Ajan v3.0 in Action — Live Autonomous Full-Stack Build (`$0.058`)
 
-### 1. Code Generation, Verification & Self-Audit / Kod Yazımı ve Doğrulama
-Automatic Turkish prompt detection, writing `fibonacci.py`, verifying execution via shell, updating the live `TASK PROGRESS` checklist, and folding tool outputs (`👁️ [OBSERVATION]`):
+In a single Docker-isolated chat session (`deepseek-ai/DeepSeek-V4.1-Flash`, total cost **~$0.058**), Minik-Ajan v3 autonomously researched EmulatorJS cores, built an HTTP Range ZIP extractor, configured a Python Socket.IO netplay backend, fixed missing WASM assets after user feedback, added 1P Solo + 2P Netplay lobby modes, and exposed a live Cloudflare Tunnel — narrating every step with `🔵` updates and collapsible tool cards:
 
-![Example 1 - Fibonacci Code Generation & Self-Audit](screenshots/example_1_fibonacci_tr.png)
+### 1. Docker Mode Prompt, Auto-Compact Limit & `/grounded-coding` Skill
+![v3 Prompt, Docker Mode & Skill Pinning](screenshots/v3_01_prompt_and_setup.jpeg)
 
-### 2. Fast Parallel Web & RSS News Analysis / Hızlı Paralel Web ve Haber Analizi
-Fetching live global news feeds in parallel (`web_fetch_txt` & `web_search`), filtering top stories in 15 seconds (4 ReAct loops), and packaging the verified `REPORT.md` and `PAYLOAD.zip`:
+### 2. Live `🔵` Step Narration, Sidebar Controls, Context Meter & Slash Bar
+![v3 Live Narration, Sidebar Controls & Slash Commands](screenshots/v3_02_live_narration_and_sidebar.jpeg)
 
-![Example 2 - Global News RSS Analysis](screenshots/example_2_global_news_rss.png)
+### 3. Live Playable Street Fighter II: Champion Edition Side-by-Side With Minik-Ajan v3
+![v3 Live Arcade Side-by-Side](screenshots/v3_03_sf2_live_side_by_side.jpeg)
 
-### 3. Local Network & Device Reconnaissance (`PAYLOAD.zip` + `REPORT.md`) / Cihaz ve Ağ Keşfi
-Multi-step autonomous LAN device discovery and service enumeration (`192.168.5.66` Orange Pi 3 LTS), automatically compiling raw scan logs and a structured Markdown executive report inside `PAYLOAD.zip`:
-
-![Example 3 - Device Information Report & Payload](screenshots/example_3_device_recon_payload.png)
+### 4. Working 1P Solo / 2P Netplay Lobby & Running Match
+![v3 Netplay Lobby & Match](screenshots/v3_04_netplay_lobby_and_match.jpeg)
 
 ---
 
-## ✨ What's New in v2.0 / v2.0 Yenilikleri
+## ✨ What's New in v3.0 / v3.0 Yenilikleri
 
-- **Local Directory Sandbox (No Docker Required) / Klasör İzolasyonu:** Every task runs inside its own `./AGENT_RUNS/agent_<id>/` sandbox directory. Any attempt to access files outside the sandbox pauses and requests your permission.
-- **Security & Sudo Permission Gates / Güvenlik ve Sudo İzin Kapıları:** Configurable permission prompts (`ASK_OUTSIDE_DIR`, `ASK_BINARY_EXEC`, `ASK_SUDO`, `ASK_SKILL_DOWNLOAD`) in `config.env` / `.env`, including a special **Sudo Permission Gate** with interactive approval in both CLI and the Web UI.
-- **Verified Web Skills (`skill_search` & `skill_download`) / Doğrulanmış Web Yetenekleri:** Searches and downloads `SKILL.md` files exclusively from verified official repositories (**Anthropic/Claude** `github.com/anthropics/skills`, **Google Gemini** `github.com/google-gemini`, **OpenAI** `github.com/openai`, `skills.sh`, `clawhub.ai`) and asks your permission before activating them.
-- **Automatic Bilingual Switching (EN / TR) / Otomatik Dil Algılama:** Detects whether your prompt is in Turkish or English and adapts its reasoning (`thought`), `TASK_PROGRESS.md`, `REPORT.md`, and UI labels automatically.
-- **Zero-Dependency Web Control Center (`server.py`):** Color-coded `[SYSTEM]`, `[USAGE]`, `[THOUGHT]`, `[TOOL_CALL]`, and `[AUDIT]` cards with collapsible `<details>` `[OBSERVATION]` accordions, live `TASK PROGRESS` streaming, and one-click `PAYLOAD.zip` download.
+- **Docker-First Dual Execution Modes (`--mode docker` default & `--mode folder`):**
+  - **Docker Mode (Default):** Runs shell and Python execution inside an isolated per-chat container mounting *only* `/workspace`. Host API keys (`~/.netrc` / `config.env`) **never enter the container**.
+  - **Folder Mode (Zero-Docker Option):** Contains all reads, edits, and execution strictly inside the target workspace folder (`--mode folder` or `/folder`).
+- **Unified `/` Slash Commands (CLI & Web UI):**
+  - `/plan` (mechanical read-only gate blocking edits & shell) · `/edit` (full editing)
+  - `/docker` · `/folder` (switch execution runtime)
+  - `/compact` · `/limit <tokens>` (manual & live-configurable auto-compaction preserving pinned skills)
+  - `/new` (fresh thread) · `/steps <n>` (adjustable max steps per turn with clean pause/resume notice)
+  - `/learn <name> [notes]` (distills session lessons into `SKILLS/<name>/SKILL.md`) · `/<skillname>` (load & pin any `SKILL.md`)
+  - `/permissions [auto|ask|strict]` (live policy inherited by all spawned team members)
+  - `/remember <note>` · `/memory` · `/forget <kw>` (persistent cross-chat user memory in `MEMORY.md`)
+  - `/teamwork <goal>` (coordinated `Researcher [read-only] -> Builder [inherits parent mode/container/permissions] -> Reviewer [read-only]` pipeline; sub-agents can never escalate past parent permissions)
+- **Antigravity-Style Minimal Web UI (`server.py`, Python 3.14-safe stdlib):**
+  - Salted PBKDF2-HMAC-SHA256 local user login with isolated per-user chats and persistent `MEMORY.md`.
+  - Left chat sidebar + consolidated session settings (`Docker`/`Folder`, `/edit`/`/plan`, Permissions, Auto-Compact context fill bar, Max Steps, Inspector & Memory drawer).
+  - Live `🔵` progress narration, collapsible `<details>` tool cards, inline Approve/Deny permission bar, and auto-growing multi-line composer.
+- **Hardened Core Engineering (`simple_robust_tools.py` & `wrapper.py`):**
+  - Native OpenAI-compatible `tools` function calling for **DeepSeek** (`api.deepseek.com`), **DeepInfra** (`api.deepinfra.com`), and **OpenRouter** (`openrouter.ai`) with `~/.netrc` credential resolution (`requests.Session(trust_env=False)`).
+  - Automatic **outbound secret redaction** (`REDACT_SECRETS=1`) scrubbing `sk-*`, `ghp_*`, `ATATT*`, `AIza*`, etc. before tool outputs ever reach an LLM provider.
+  - Codex-style navigation (`file_outline`, `grep_search` with context, `read_range`, `find_files`, `git_diff`), strict SHA-256 read-before-edit locks, and mechanical `py_compile` verification before completion.
+
+---
+
+## 📊 Harness Efficiency Snapshot (`DeepSeek-V4.1-Flash`)
+
+On a 20-task fixed-model pure-harness evaluation (`deepseek-ai/DeepSeek-V4.1-Flash` via Harbor):
+- **`minik-ajan-v3`:** `20/20` passed (`0` exceptions), `519K` total tokens, **`$0.025`** total cost.
+- **`terminus-2`:** `20/20` passed (`0` exceptions), `486K` total tokens.
+- **`opencode`:** `15/20` passed (`13` exceptions incl. container setup timeouts), `824K` total tokens.
+
+*(Note: 20 synthetic harness tasks measure architectural efficiency and reliability rather than full leaderboard rankings; on a 5-task official Terminal-Bench 2.0 pilot, `minik-ajan-v3` passed `4/5` for `$0.045` total.)*
 
 ---
 
@@ -47,20 +68,33 @@ Multi-step autonomous LAN device discovery and service enumeration (`192.168.5.6
 git clone https://github.com/TeaCult/Minik-Ajan.git
 cd Minik-Ajan
 
-# 1. Configure your OpenRouter API key / API anahtarınızı ayarlayın:
-cp config.env.example config.env
-# Edit config.env and set OPENROUTER_API_KEY=sk-or-v1-...
-
-# 2. Install optional Python helpers / Yardımcı paketleri kurun:
+# 1. Install minimal dependencies (Python 3.11–3.14):
 pip install -r requirements.txt
 
-# 3. Launch the Web Control Center / Web Kontrol Merkezini başlatın:
-python3 server.py
-# Open http://127.0.0.1:5000 in your browser!
+# 2. Configure an API key via ~/.netrc (recommended, chmod 600) OR config.env:
+cp config.env.example config.env
+# Edit config.env with your DEEPSEEK_API_KEY, DEEPINFRA_API_KEY, or OPENROUTER_API_KEY
 
-# Or run directly from the CLI Orchestrator / Veya doğrudan terminalden çalıştırın:
-python3 orchestrator.py --once --task "İlk 12 Fibonacci sayısını hesaplayan bir Python betiği yaz, çalıştırarak doğrula ve REPORT.md oluştur."
+# 3. Launch the Web Control Center (Python 3.14 stdlib, no external web framework):
+python3 server.py
+# Open http://localhost:8080 -> Register a local profile -> Start chatting!
+
+# Or run the interactive CLI directly (defaults to Docker mode):
+python3 orchestrator.py --mode docker
+# Or without Docker (folder-contained mode):
+python3 orchestrator.py --mode folder --workspace /path/to/your/repo
 ```
+
+---
+
+## 🏗️ Monolithic Architecture (4 Files)
+
+| File | Responsibility |
+| :--- | :--- |
+| `simple_robust_tools.py` | Dual-mode `ToolRuntime` (`docker` / `folder`), Codex navigation & SHA-256 `edit`, `SkillRegistry`, outbound secret redaction, provider & `~/.netrc` auth |
+| `wrapper.py` | Multi-turn `AgentSession`, unified `/` slash commands, permission-inheriting `/teamwork` & `invoke_subagent`, compaction, `py_compile` verify gate |
+| `orchestrator.py` | Lean interactive CLI client (`~96` LOC) |
+| `server.py` | Stdlib HTTP/SSE server, PBKDF2 user auth, per-user `MEMORY.md`, embedded Antigravity-style Web UI |
 
 ---
 
