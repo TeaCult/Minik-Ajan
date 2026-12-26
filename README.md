@@ -1,115 +1,357 @@
-# Minik-Ajan v3.0 (English & Türkçe)
+<p align="center">
+  <img src="docs/assets/hero-banner.svg" alt="Minik-Ajan v3.1 — Monolithic Autonomous Agent Engine" width="100%" />
+</p>
 
-### 💡 Core Philosophy & Value Proposition / Temel Fikir ve Katma Değer
+<p align="center">
+  <img src="https://img.shields.io/badge/Release-v3.1.0-485e4e?style=flat-square&labelColor=14181b" alt="Release v3.1.0" />
+  <img src="https://img.shields.io/badge/Python-3.11%E2%80%933.14-3a4540?style=flat-square&labelColor=14181b" alt="Python 3.11-3.14" />
+  <img src="https://img.shields.io/badge/Engine-4_Monolithic_Files-526058?style=flat-square&labelColor=14181b" alt="4 Monolithic Files" />
+  <img src="https://img.shields.io/badge/Sandbox-Docker_%7C_Folder-3a4540?style=flat-square&labelColor=14181b" alt="Docker or Folder Sandbox" />
+  <img src="https://img.shields.io/badge/Controls-6_Orthogonal_Switches-485e4e?style=flat-square&labelColor=14181b" alt="6 Orthogonal Switches" />
+  <img src="https://img.shields.io/badge/License-MIT-2c3430?style=flat-square&labelColor=14181b" alt="MIT License" />
+</p>
 
-**Why Minik-Ajan Exists (EN):** The core idea behind **Minik-Ajan** is to provide a fast, transparent, zero-boilerplate laboratory for **testing agentic hypotheses, slash-command workflows, and custom memory structures** (user-scoped `MEMORY.md`, pinned `SKILL.md` playbooks, context compaction, permission-inheriting `/teamwork` sub-agents, and mechanical self-verification). Heavy frameworks bury the agent loop beneath opaque abstractions; **Minik-Ajan v3.0** keeps the entire engine, dual-mode Docker/Folder runtime, CLI, and Antigravity-inspired Web UI inside **4 lean monolithic Python files (~3,300 LOC total, stdlib + `requests` + `PyYAML`)** so you can inspect every line, test new memory or harness ideas in minutes, and run real multi-step engineering tasks for pennies.
+<p align="center">
+  <b>Transparent, engine-grade autonomous coding &amp; research harness in 4 Python files.</b><br/>
+  Built with <b>6th-Sense Meta-Cognition</b>, <b>Urgency-Criticality First</b> compression gates, a <b>&lt;90% Local GPU VRAM Governor</b>, and lock-free mid-flight steering.<br/>
+  Runs isolated Docker or folder sandboxes across cloud APIs (DeepSeek, DeepInfra, OpenRouter) and local GPU Ollama swarms.
+</p>
 
-**Neden Minik-Ajan? (TR):** **Minik-Ajan**'ın arkasındaki temel fikir; **yeni ajan hipotezlerini, bellek (memory) yapılarını ve yetenek (`SKILL.md`) akışlarını** şeffaf ve yalın bir deney ortamında hızla test etmektir. Ağır framework'lerin karmaşık soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, `/` komutlarını ve Web arayüzünü yalnızca **4 sade Python dosyasında** tutarak birkaç dakika içinde yeni ajan fikirleri geliştirip kuruşlarla (`DeepSeek-V4.1-Flash` vb.) gerçek görevlerde doğrulayabilirsiniz.
-
----
-
-## 📸 Minik-Ajan v3.0 in Action — Live Autonomous Full-Stack Build (`$0.058`)
-
-In a single Docker-isolated chat session (`deepseek-ai/DeepSeek-V4.1-Flash`, total cost **~$0.058**), Minik-Ajan v3 autonomously researched EmulatorJS cores, built an HTTP Range ZIP extractor, configured a Python Socket.IO netplay backend, fixed missing WASM assets after user feedback, added 1P Solo + 2P Netplay lobby modes, and exposed a live Cloudflare Tunnel — narrating every step with `🔵` updates and collapsible tool cards:
-
-### 1. Docker Mode Prompt, Auto-Compact Limit & `/grounded-coding` Skill
-![v3 Prompt, Docker Mode & Skill Pinning](screenshots/v3_01_prompt_and_setup.jpeg)
-
-### 2. Live `🔵` Step Narration, Sidebar Controls, Context Meter & Slash Bar
-![v3 Live Narration, Sidebar Controls & Slash Commands](screenshots/v3_02_live_narration_and_sidebar.jpeg)
-
-### 3. Live Playable Street Fighter II: Champion Edition Side-by-Side With Minik-Ajan v3
-![v3 Live Arcade Side-by-Side](screenshots/v3_03_sf2_live_side_by_side.jpeg)
-
-### 4. Working 1P Solo / 2P Netplay Lobby & Running Match
-![v3 Netplay Lobby & Match](screenshots/v3_04_netplay_lobby_and_match.jpeg)
-
----
-
-## 🧠 What's New in v3.1 — 6th-Sense Meta-Cognition, Urgency-Criticality First & Swarm Control
-
-- **6th-Sense Meta-Cognition (`/meta-cog on|off`):** Independent process-health watchdog auditing compact step/tool trace digests every 2 turns and after sub-agent fan-outs, returning strict JSON (`ok | warn | abort` + `steer`) to nudge drifting agents mid-flight or halt fatal grounding/logic collapse (reuses local Ollama with `think: false` JSON or any `CRITIC_MODEL`).
-- **Urgency & Criticality-First (`/urgency on|off`) + Wall-Clock Budget (`/budget <sec|auto|off>`):** Separate switches for critical-info-first compression gates (`45%` / `20%` / `0%` remaining) and pure wall-clock ceilings (`30s` classic / `120s` swarm defaults), backed by socket-closing `http.client` cancellation so local Ollama frees GPU slots immediately on Stop or deadline expiry.
-- **6 Orthogonal Control Toggles (CLI & Web UI):** Toggle `/meta-cog`, `/fact-check` (0ms URL provenance guard + `SKILLS/fact-check`), `/urgency`, `/budget`, `/swarm-research [on|auto|off]` (`SKILLS/swarm-research` + `ThreadPoolExecutor` parallel fan-out), and `/turn-control` (hard Python failed-tool & cycle loop-breaker + mandatory `🔵 <what> in order to <why>` narration) independently without affecting cloud `DeepSeek-V4.1-Flash` workflows.
-- **Local GPU VRAM Governor (`<90%` Safety Ceiling):** On localhost/LAN endpoints (auto no-op on cloud APIs), reads AMD sysfs / `nvidia-smi`, Ollama `/api/ps`, and rolling `tok/s` to gate parallel sub-agent workers below 85–90% VRAM and tighten compaction/output limits automatically under load.
-- **Live Mid-Flight Steering, Foldable Tool Tray & 3-Way `~/.netrc` Search:** Lock-free **Stop** button (`/stop`), live `_inbox` steering that slips into active agents and nested sub-agents, one collapsible per-turn tool tray with **Output: Trimmed / Full** toggle (`<ui-show-trimmed>` warning badge), and globally throttled **Serper.dev ↔ Brave Search ↔ DuckDuckGo** round-robin rotation (+ locale-aware Google News RSS & stdlib XML RSS parsing) reading keys strictly from `~/.netrc`.
+<p align="center">
+  <a href="#why-minik-ajan">Why Minik-Ajan</a> •
+  <a href="#engine-architecture">Architecture</a> •
+  <a href="#6th-sense-meta-cognition--urgency-criticality-first">6th-Sense &amp; Urgency</a> •
+  <a href="#the-6-orthogonal-control-switches">Control Switches</a> •
+  <a href="#gpu-vram-governor-live-steering--search">GPU &amp; Search</a> •
+  <a href="#see-it-in-action">Showcase</a> •
+  <a href="#benchmarks">Benchmarks</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#reference">Reference</a>
+</p>
 
 ---
 
-## ✨ What's New in v3.0 / v3.0 Yenilikleri
+## Why Minik-Ajan?
 
-- **Docker-First Dual Execution Modes (`--mode docker` default & `--mode folder`):**
-  - **Docker Mode (Default):** Runs shell and Python execution inside an isolated per-chat container mounting *only* `/workspace`. Host API keys (`~/.netrc` / `config.env`) **never enter the container**.
-  - **Folder Mode (Zero-Docker Option):** Contains all reads, edits, and execution strictly inside the target workspace folder (`--mode folder` or `/folder`).
-- **Unified `/` Slash Commands (CLI & Web UI):**
-  - `/plan` (mechanical read-only gate blocking edits & shell) · `/edit` (full editing)
-  - `/docker` · `/folder` (switch execution runtime)
-  - `/compact` · `/limit <tokens>` (manual & live-configurable auto-compaction preserving pinned skills)
-  - `/new` (fresh thread) · `/steps <n>` (adjustable max steps per turn with clean pause/resume notice)
-  - `/learn <name> [notes]` (distills session lessons into `SKILLS/<name>/SKILL.md`) · `/<skillname>` (load & pin any `SKILL.md`)
-  - `/permissions [auto|ask|strict]` (live policy inherited by all spawned team members)
-  - `/remember <note>` · `/memory` · `/forget <kw>` (persistent cross-chat user memory in `MEMORY.md`)
-  - `/teamwork <goal>` (coordinated `Researcher [read-only] -> Builder [inherits parent mode/container/permissions] -> Reviewer [read-only]` pipeline; sub-agents can never escalate past parent permissions)
-- **Antigravity-Style Minimal Web UI (`server.py`, Python 3.14-safe stdlib):**
-  - Salted PBKDF2-HMAC-SHA256 local user login with isolated per-user chats and persistent `MEMORY.md`.
-  - Left chat sidebar + consolidated session settings (`Docker`/`Folder`, `/edit`/`/plan`, Permissions, Auto-Compact context fill bar, Max Steps, Inspector & Memory drawer).
-  - Live `🔵` progress narration, collapsible `<details>` tool cards, inline Approve/Deny permission bar, and auto-growing multi-line composer.
-- **Hardened Core Engineering (`simple_robust_tools.py` & `wrapper.py`):**
-  - Native OpenAI-compatible `tools` function calling for **DeepSeek** (`api.deepseek.com`), **DeepInfra** (`api.deepinfra.com`), and **OpenRouter** (`openrouter.ai`) with `~/.netrc` credential resolution (`requests.Session(trust_env=False)`).
-  - Automatic **outbound secret redaction** (`REDACT_SECRETS=1`) scrubbing `sk-*`, `ghp_*`, `ATATT*`, `AIza*`, etc. before tool outputs ever reach an LLM provider.
-  - Codex-style navigation (`file_outline`, `grep_search` with context, `read_range`, `find_files`, `git_diff`), strict SHA-256 read-before-edit locks, and mechanical `py_compile` verification before completion.
+Most agent frameworks bury tool execution, context compaction, and multi-agent coordination behind deep plugin hierarchies that are hard to audit and fragile under local or budget-constrained models. **Minik-Ajan** keeps the entire autonomous runtime—control plane, dual-mode Docker/Folder sandbox, parallel swarm runner, interactive CLI, and stdlib Web Control Center—inside **4 readable Python files (~5,323 LOC, stdlib + `requests` + `PyYAML`)**.
+
+- **Inspectable control plane:** Read every loop guard, meta-cognitive check, budget gate, and compaction rule top-to-bottom without hunting across abstraction layers.
+- **Engine-level reliability:** Hard Python failed-tool and cycle loop breakers, 0ms URL provenance verification, socket-closing cancellation, and a local `<90%` VRAM governor protect both cloud runs and consumer GPUs.
+- **Zero-penalty cloud compatibility:** Every v3.1 safety and steering subsystem toggles independently via `/` commands or environment variables, and local GPU heuristics auto-noop on cloud endpoints (`DeepSeek`, `DeepInfra`, `OpenRouter`).
+
+> **Türkçe Özet:** **Minik-Ajan**, ağır framework soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, **6. his meta-biliş (`/meta-cog`)**, **aciliyet-kritiklik önceliği (`/urgency`)**, **`<90%` GPU VRAM denetleyicisi** ve Web kontrol merkezini yalnızca **4 sade Python dosyasında** sunar. Hem bulut API'leriyle (`DeepSeek-V4.1-Flash` vb.) hem de yerel GPU `Ollama` sürüleriyle doğrudan çalışır.
 
 ---
 
-## 📊 Harness Efficiency Snapshot (`DeepSeek-V4.1-Flash`)
+## Engine Architecture
 
-On a 20-task fixed-model pure-harness evaluation (`deepseek-ai/DeepSeek-V4.1-Flash` via Harbor):
-- **`minik-ajan-v3`:** `20/20` passed (`0` exceptions), `519K` total tokens, **`$0.025`** total cost.
-- **`terminus-2`:** `20/20` passed (`0` exceptions), `486K` total tokens.
-- **`opencode`:** `15/20` passed (`13` exceptions incl. container setup timeouts), `824K` total tokens.
+```mermaid
+flowchart LR
+    subgraph UI["Interfaces & Live Control"]
+        WEB["Web Control Center<br/>server.py · SSE · /stop · _inbox"]
+        CLI["Interactive REPL<br/>orchestrator.py · TTY"]
+    end
 
-*(Note: 20 synthetic harness tasks measure architectural efficiency and reliability rather than full leaderboard rankings; on a 5-task official Terminal-Bench 2.0 pilot, `minik-ajan-v3` passed `4/5` for `$0.045` total.)*
+    subgraph CORE["AgentSession Control Plane (wrapper.py)"]
+        LOOP["ReAct Execution Loop<br/>+ Mid-Flight _inbox Drain"]
+        MC["6th-Sense Meta-Cog<br/>Jev JSON Watchdog"]
+        UG["Urgency & Budget<br/>45% / 20% / 0% Gates"]
+        FC["Fact-Check Guard<br/>0ms URL Provenance"]
+        TC["Turn Control<br/>Loop Breaker + Intent"]
+        SW["Swarm Fan-Out<br/>ThreadPoolExecutor"]
+        LOOP --- MC
+        LOOP --- UG
+        LOOP --- FC
+        LOOP --- TC
+        LOOP --- SW
+    end
 
-👉 **Full per-task tables, reproducible Harbor generator (`benchmarks/`), and methodology:** see [`BENCHMARKS.md`](BENCHMARKS.md).
+    subgraph SYS["Resource & Execution Layer (simple_robust_tools.py)"]
+        GOV["GPU VRAM Governor<br/>Under 90% Cap · Cloud No-op"]
+        HTTP["Cancelable HTTP<br/>Socket-Closing http.client"]
+        RT["ToolRuntime<br/>Docker Container | Folder"]
+        SRCH["3-Way Search Rotation<br/>Serper · Brave · DDG (.netrc)"]
+    end
 
----
-
-## 🚀 Quick Start / Hızlı Başlangıç
-
-```bash
-git clone https://github.com/TeaCult/Minik-Ajan.git
-cd Minik-Ajan
-
-# 1. Install minimal dependencies (Python 3.11–3.14):
-pip install -r requirements.txt
-
-# 2. Configure an API key via ~/.netrc (recommended, chmod 600) OR config.env:
-cp config.env.example config.env
-# Edit config.env with your DEEPSEEK_API_KEY, DEEPINFRA_API_KEY, or OPENROUTER_API_KEY
-
-# 3. Launch the Web Control Center (Python 3.14 stdlib, no external web framework):
-python3 server.py
-# Open http://localhost:8080 -> Register a local profile -> Start chatting!
-
-# Or run the interactive CLI directly (defaults to Docker mode):
-python3 orchestrator.py --mode docker
-# Or without Docker (folder-contained mode):
-python3 orchestrator.py --mode folder --workspace /path/to/your/repo
+    WEB --> LOOP
+    CLI --> LOOP
+    SW --> GOV
+    LOOP --> HTTP
+    LOOP --> RT
+    RT --> SRCH
 ```
 
 ---
 
-## 🏗️ Monolithic Architecture (4 Files)
+## 6th-Sense Meta-Cognition & Urgency-Criticality First
 
-| File | Responsibility |
+Minik-Ajan v3.1 separates **process-health sensing**, **criticality prioritization**, and **wall-clock deadlines** into independent mechanical subsystems instead of conflating them into a single prompt instruction.
+
+### 1. 6th-Sense Meta-Cognition (`/meta-cog on|off`)
+
+An independent watchdog inspects compact step and tool-trace digests every 2 turns and immediately after sub-agent fan-outs, evaluating trajectory health outside the active reasoning thread:
+
+- **Strict JSON verdict:** Returns `{"status": "ok" | "warn" | "abort", "reason": "...", "steer": "..."}` using native Ollama `/api/chat` (`think: false`, `format: "json"`) on local endpoints or any configured `CRITIC_MODEL` on cloud providers.
+- **Mid-flight correction:** On `warn`, injects a concise steering correction into the active session before the next tool call; on `abort`, halts fatal grounding collapse or unproductive loops cleanly.
+- **Low overhead:** Compact trace digests keep local checks near 1–3 seconds without crowding the worker's context window.
+
+### 2. Urgency-Criticality First (`/urgency on|off`) & Wall-Clock Budget (`/budget <sec|auto|off>`)
+
+`/urgency` controls *how* the engine prioritizes and compresses work; `/budget` controls *whether* a hard wall-clock timer is enforced.
+
+| Mode Combination | Runtime Behavior |
 | :--- | :--- |
-| `simple_robust_tools.py` | Dual-mode `ToolRuntime` (`docker` / `folder`), Codex navigation & SHA-256 `edit`, `SkillRegistry`, outbound secret redaction, provider & `~/.netrc` auth |
-| `wrapper.py` | Multi-turn `AgentSession`, unified `/` slash commands, permission-inheriting `/teamwork` & `invoke_subagent`, compaction, `py_compile` verify gate |
-| `orchestrator.py` | Lean interactive CLI client (`~96` LOC) |
-| `server.py` | Stdlib HTTP/SSE server, PBKDF2 user auth, per-user `MEMORY.md`, embedded Antigravity-style Web UI |
+| `/urgency on` + `/budget <sec\|auto>` | Injects the critical-facts-first policy and activates three progressive gates as remaining time drops: **Gate 1 (`<=45%`)** tightens reasoning and caps output to `2,560` tokens; **Gate 2 (`<=20%`)** stops new searches/workers and caps output to `2,048` tokens; **Gate 3 (`0%`)** triggers flattened-evidence final synthesis (`think: false`, `max_attempts=1`). |
+| `/urgency on` + `/budget off` | Keeps the critical-facts-first system policy active and caps per-step generation to `2,560` tokens without enforcing a hard clock timeout. |
+| `/urgency off` + `/budget <sec\|auto>` | Disables early `45%` / `20%` compression nudges while retaining the hard wall-clock ceiling and socket-closing cancellation at `0%`. |
+| `/urgency off` + `/budget off` | Fully unconstrained wall-clock execution; **Stop** (`/stop`) and the `<90%` local VRAM ceiling always remain active. |
+
+> **Why socket-closing HTTP matters:** Abandoning a blocked `requests.post` thread leaves the underlying TCP socket open, causing local Ollama servers to keep burning GPU slots on dead calls. Minik-Ajan routes cancelable LLM calls through a custom `http.client` transport (`_post_json_cancelable`) that closes the raw socket within ~200ms on Stop or deadline expiry so Ollama immediately logs `cancel task` and frees all GPU slots.
 
 ---
 
-## 📄 License / Lisans
+## The 6 Orthogonal Control Switches
 
-MIT License — applies to the entire repository including the agent core, Web UI, and the `benchmarks/` harness evaluation suite (see [`LICENSE`](LICENSE) / [`LISANS`](LISANS)). Retention of the copyright and MIT license notice is required for any reuse or benchmark derivatives.
+Toggle any control live in the Web UI sidebar, via `/` commands, or at startup via environment variables:
+
+| Switch | Values | Default Env Var | Responsibility |
+| :--- | :--- | :--- | :--- |
+| `/meta-cog` | `on \| off` | `MINIK_META_COG=1` | 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + mid-flight `steer`). |
+| `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=1` | 0ms mechanical URL provenance guard (blocks invented URLs not observed in tool outputs) + pins `SKILLS/fact-check/SKILL.md`. |
+| `/urgency` | `on \| off` | `MINIK_URGENCY=1` | Critical-info-first ordering, `2,560`-token cap, and `45% / 20% / 0%` compression gates when paired with `/budget`. |
+| `/budget` | `<sec> \| auto \| off` | `MINIK_DEFAULT_BUDGET=1` (`30s` / `120s`) | Independent wall-clock deadline (`MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S`) enforced down to HTTP socket cancellation. |
+| `/swarm-research` | `on \| auto \| off` | `MINIK_SWARM_MODE=auto` | Parallel `ThreadPoolExecutor` sub-agent fan-out (`auto` activates when 2+ sub-agents run; `on` pins `SKILLS/swarm-research/SKILL.md`). |
+| `/turn-control` | `on \| off` | `MINIK_TURN_CONTROL=1` | Hard Python failed-tool & identical-cycle loop breaker (`_ToolLoopGuard`) + mandatory `🔵 <what> in order to <why>` narration. |
+
+---
+
+## GPU VRAM Governor, Live Steering & Search
+
+### Local GPU VRAM Governor (`<90%` Safety Ceiling)
+
+When pointed at a localhost or LAN endpoint (`127.0.0.1`, `localhost`, RFC1918), `_LocalResourceGovernor` polls AMD sysfs (`mem_info_vram_used` / `mem_info_vram_total`), `nvidia-smi`, Ollama `/api/ps`, and rolling generation `tok/s`:
+
+- **Automatic worker gating:** Scales down concurrent `ThreadPoolExecutor` fan-out workers as VRAM approaches `85%` and caps concurrency at `1` above `90%` so local multi-agent swarms do not trigger OOM or GTT spill crashes.
+- **Adaptive pressure relief:** Automatically tightens working-memory compaction thresholds and per-step output caps under high VRAM pressure or throughput degradation.
+- **Cloud auto-noop:** Immediately bypasses all GPU polling when talking to remote cloud endpoints.
+
+### Live Interactive Control Center (`server.py`)
+
+- **Lock-free Stop (`/stop`):** Clicking **Stop** or calling `POST /api/sessions/<id>/stop` interrupts active LLM calls, sub-agents, and tool batches without waiting for the session mutex.
+- **Mid-flight `_inbox` steering:** Messages sent while an agent or swarm is actively running slip straight into `_inbox`, are drained before the next LLM step, and propagate down into active sub-agents.
+- **Foldable per-turn tool tray & full-output switch:** Groups all tool calls within a turn into one collapsible tray and adds an **Output: Trimmed / Full** toggle in the header, marking trimmed payloads explicitly with `<ui-show-trimmed>`.
+- **Mandatory intent narration:** Every turn announces `🔵 <what> in order to <why>` before executing tool calls (toggleable via `/turn-control`).
+
+### Resilient 3-Way `~/.netrc` Web Search Rotation
+
+To eliminate single-provider rate limits and hangs during parallel research swarms, `web_search` in `simple_robust_tools.py` runs:
+
+- **Global cross-worker throttle:** Coordinates all concurrent workers through a shared minimum interval (`MINIK_SEARCH_GLOBAL_INTERVAL_S`, default `0.5s`).
+- **3-way round-robin rotation:** Cycles across **Serper.dev**, **Brave Search**, and **DuckDuckGo Lite**, backed by 60-second per-provider circuit breakers (`MINIK_DDG_COOLDOWN_S`) and a locale-aware Google News RSS + stdlib XML RSS parser fallback.
+- **Zero-repo credentials:** Reads `api.search.brave.com` and `google.serper.dev` keys directly from `~/.netrc` (`chmod 600`), with resilient block parsing and outbound `BSA*` secret redaction (`REDACT_SECRETS=1`).
+
+---
+
+## See It in Action
+
+### Live Autonomous Full-Stack Build in Docker (`DeepSeek-V4.1-Flash`, `~$0.058`)
+
+In a single Docker-isolated session, Minik-Ajan researched EmulatorJS cores, built an HTTP Range ZIP extractor, configured a Python Socket.IO netplay backend, patched missing WASM assets after user feedback, added 1P Solo + 2P Netplay lobby modes, and exposed a live tunnel—narrating every step with `🔵` intent lines and collapsible tool cards.
+
+<p align="center">
+  <img src="screenshots/v3_01_prompt_and_setup.jpeg" alt="Docker Mode Prompt, Auto-Compact Limit & /grounded-coding Skill" width="96%" />
+</p>
+
+<p align="center">
+  <img src="screenshots/v3_02_live_narration_and_sidebar.jpeg" alt="Live Narration, Sidebar Controls, Context Meter & Slash Bar" width="96%" />
+</p>
+
+<p align="center">
+  <img src="screenshots/v3_03_sf2_live_side_by_side.jpeg" alt="Live Playable Street Fighter II Side-by-Side With Minik-Ajan" width="96%" />
+</p>
+
+<p align="center">
+  <img src="screenshots/v3_04_netplay_lobby_and_match.jpeg" alt="Working 1P Solo / 2P Netplay Lobby & Running Match" width="96%" />
+</p>
+
+### Verified Local GPU Swarm Telemetry (`v3.1`, `lfm3:latest` on AMD RX 7600 XT 16 GB)
+
+Measured on an unconstrained 4-worker parallel news cross-check swarm (`OLLAMA_NUM_PARALLEL=6`, `49,152` context, `q8_0` KV cache, 3-way `~/.netrc` search rotation):
+
+| Metric | Observed Result |
+| :--- | :--- |
+| **Workers & Status** | 4 parallel workers · `completed` |
+| **Total Wall Time & Tokens** | `374s` · `185.6K` total tokens (`48.2K` completion) · `$0.00` local cost |
+| **Peak GPU VRAM** | `6.85 GB / 17.16 GB` (`39.9%`, governed well below `90%` ceiling) |
+| **6th-Sense `/meta-cog`** | 2 Jev JSON audits (`1.47s`, `2.52s`, both `[OK]`) |
+| **0ms `/fact-check` Guard** | Blocked unverified URL claim automatically before final synthesis |
+| **Socket Cancellation Check** | Stop / deadline hangup verified in `1.20s` (`Ollama cancel task` -> `all slots are idle`) |
+
+---
+
+## Benchmarks
+
+### Harness Efficiency Baseline (`DeepSeek-V4.1-Flash`, v3.0 Harbor Suite)
+
+On a 20-task fixed-model pure-harness evaluation (`deepseek-ai/DeepSeek-V4.1-Flash` via Harbor):
+
+| Harness | Passed | Exceptions | Total Tokens | Total Cost |
+| :--- | :---: | :---: | ---: | ---: |
+| **`minik-ajan-v3`** | **20 / 20** | **0** | 519K | **$0.025** |
+| `terminus-2` | 20 / 20 | 0 | 486K | — |
+| `opencode` | 15 / 20 | 13 | 824K | — |
+
+*(20 synthetic harness tasks evaluate architectural efficiency and reliability rather than full leaderboard standing; on a 5-task official Terminal-Bench 2.0 pilot, `minik-ajan-v3` passed `4/5` for `$0.045` total. Full per-task tables and the reproducible Harbor generator live in [`BENCHMARKS.md`](BENCHMARKS.md).)*
+
+---
+
+## Quick Start
+
+### 1. Install Minimal Dependencies (Python 3.11–3.14)
+
+```bash
+git clone https://github.com/TeaCult/Minik-Ajan.git
+cd Minik-Ajan
+pip install -r requirements.txt
+```
+
+### 2. Configure Credentials Safely via `~/.netrc` (Recommended)
+
+Store API keys outside the repository in `~/.netrc` (`chmod 600 ~/.netrc`)—or copy `config.env.example` to `config.env` for local overrides:
+
+```netrc
+# LLM Providers (configure any one or more)
+machine api.deepinfra.com
+  password YOUR_DEEPINFRA_API_KEY
+
+machine api.deepseek.com
+  password YOUR_DEEPSEEK_API_KEY
+
+machine openrouter.ai
+  password YOUR_OPENROUTER_API_KEY
+
+# Optional Web Search Rotation (falls back cleanly to DuckDuckGo + Google News RSS if omitted)
+machine api.search.brave.com
+  password YOUR_BRAVE_SEARCH_KEY
+
+machine google.serper.dev
+  password YOUR_SERPER_DEV_KEY
+```
+
+### 3. Launch Web Control Center or Interactive CLI
+
+```bash
+# Web Control Center (stdlib HTTP/SSE server, default http://localhost:8080)
+python3 server.py
+
+# Interactive CLI in Docker mode (default — mounts only /workspace, host keys never enter container)
+python3 orchestrator.py --mode docker
+
+# Interactive CLI in zero-Docker Folder mode
+python3 orchestrator.py --mode folder --workspace /path/to/your/repo
+```
+
+### 4. Running Against Local GPU Ollama (Parallel Swarms)
+
+```bash
+# Terminal 1: Start Ollama with parallel slots for swarm workers
+OLLAMA_NUM_PARALLEL=6 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_KV_CACHE_TYPE=q8_0 \
+  ollama serve
+
+# Terminal 2: Point Minik-Ajan at your local Ollama OpenAI-compatible endpoint
+LLM_PROVIDER=deepinfra \
+DEEPINFRA_URL=http://127.0.0.1:11434/v1 \
+DEEPINFRA_API_KEY=ollama \
+MODEL_NAME=lfm3:latest \
+MINIK_PORT=8090 \
+  python3 server.py
+```
+
+---
+
+## Monolithic Architecture (4 Files)
+
+| File | LOC | Responsibility |
+| :--- | ---: | :--- |
+| [`simple_robust_tools.py`](simple_robust_tools.py) | 1,609 | Dual-mode `ToolRuntime` (`docker` / `folder`), Codex navigation (`file_outline`, `grep_search`, `read_range`, `find_files`, `git_diff`), SHA-256 read-before-edit locks, `SkillRegistry`, 3-way `~/.netrc` web search & XML RSS parser, outbound secret redaction |
+| [`wrapper.py`](wrapper.py) | 2,484 | `AgentSession`, socket-closing `_post_json_cancelable`, 6th-sense `/meta-cog` watchdog, `/urgency` + `/budget` gates, `/fact-check` URL guard, `_LocalResourceGovernor`, `_ToolLoopGuard`, parallel `ThreadPoolExecutor` swarm & `/teamwork`, unified `/` slash router |
+| [`server.py`](server.py) | 1,134 | Python 3.14-safe stdlib HTTP/SSE server, salted PBKDF2-HMAC-SHA256 local auth, per-user `MEMORY.md`, lock-free `/api/sessions/<id>/stop`, embedded Web Control Center |
+| [`orchestrator.py`](orchestrator.py) | 96 | Lean interactive TTY CLI front-end decoupled from `wrapper.py` and `server.py` |
+
+Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-research`, and `fact-check` (plus dynamic `/learn <name>` skill distillation).
+
+---
+
+## Reference
+
+<details>
+<summary><b>Unified Slash Commands (CLI &amp; Web UI)</b></summary>
+
+| Command | Action |
+| :--- | :--- |
+| `/meta-cog [on\|off]` | Toggle 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + `steer`) |
+| `/fact-check [on\|off\|<claim>]` | Toggle 0ms URL provenance guard & `fact-check` skill (or run a check immediately) |
+| `/urgency [on\|off]` | Toggle critical-info-first policy and `45% / 20% / 0%` compression gates |
+| `/budget [<sec>\|auto\|off]` | Set wall-clock deadline (`30s` classic / `120s` swarm defaults, custom seconds/minutes, or `off`) |
+| `/swarm-research [on\|auto\|off]` | Control parallel `ThreadPoolExecutor` fan-out & `swarm-research` playbook |
+| `/turn-control [on\|off]` | Toggle hard failed-tool/cycle loop breaker & mandatory `🔵 <what> in order to <why>` narration |
+| `/stop` (`/cancel`, `/abort`) | Lock-free immediate stop interrupting active LLM sockets and sub-agents |
+| `/plan` / `/edit` | Mechanically block edits & shell (`plan`) or restore full execution (`edit`) |
+| `/docker` / `/folder` | Switch between isolated Docker container mode and zero-Docker folder mode |
+| `/permissions [auto\|ask\|strict]` | Set live approval policy inherited by all spawned sub-agents |
+| `/teamwork <goal>` | Run coordinated `Researcher (read-only) -> Builder -> Reviewer (read-only)` pipeline |
+| `/compact` / `/limit <tokens>` | Manual compaction or live auto-compact context ceiling (`2,000`–`250,000` tokens) |
+| `/steps <3..200>` / `/verify [on\|off]` | Adjust max steps per turn or final goal double-check |
+| `/remember <note>` / `/memory` / `/forget <kw>` | Manage persistent per-user `MEMORY.md` across sessions |
+| `/learn <name> [notes]` / `/<skill>` | Distill session lessons into `SKILLS/<name>/SKILL.md` or pin any installed skill |
+| `/pack [zip_name]` | Write `REPORT.md` and zip clean workspace deliverables (excludes `.git` and secrets) |
+| `/status` / `/new` / `/help` | Inspect live runtime telemetry (switches, VRAM, `tok/s`, tokens, cost), reset thread, or show help |
+
+</details>
+
+<details>
+<summary><b>CLI Flags, Server Endpoints &amp; Environment Variables</b></summary>
+
+#### CLI Flags (`orchestrator.py` & `wrapper.py`)
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--workspace <PATH>` | `AGENT_RUNS/<id>` | Target folder or Git repository |
+| `--mode <docker\|folder>` | `AGENT_EXEC_MODE` (`docker`) | Execution runtime |
+| `--agent-mode <edit\|plan>` | `edit` | Initial read/write or mechanical read-only mode |
+| `--permission <auto\|ask\|strict>` | `AGENT_PERMISSION_POLICY` (`auto`) | Tool approval policy inherited by sub-agents |
+| `--provider <NAME>` / `--model <ID>` | Auto-detected | Override provider (`deepseek`, `deepinfra`, `openrouter`) and model |
+| `--task <TEXT>` / `--once` | — | Run an initial prompt and optionally exit |
+| `--max-steps <N>` | `MAX_STEPS` (`25`) | Maximum agent steps per turn |
+| `--session-id <ID>` | Generated | Resume an existing session under `SESSIONS/` |
+
+#### Key Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `LLM_PROVIDER`, `MODEL_NAME` | Auto | Select provider (`deepseek`, `deepinfra`, `openrouter`) and model slug |
+| `DEEPSEEK_URL`, `DEEPINFRA_URL`, `OPENROUTER_URL` | Provider defaults | Custom OpenAI-compatible base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`) |
+| `CRITIC_MODEL` | Active `MODEL_NAME` | Dedicated model for `/meta-cog` Jev JSON health checks |
+| `MINIK_META_COG`, `MINIK_FACT_CHECK`, `MINIK_URGENCY`, `MINIK_TURN_CONTROL` | `1` | Initial on/off defaults for control switches (`0` disables) |
+| `MINIK_DEFAULT_BUDGET`, `MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S` | `1`, `30`, `120` | Default wall-clock budget enablement and classic/swarm seconds |
+| `MINIK_SWARM_MODE`, `MINIK_MAX_PARALLEL_WORKERS` | `auto`, `6` | Swarm trigger mode (`on \| auto \| off`) and hard worker cap (`1..12`) |
+| `MINIK_SEARCH_GLOBAL_INTERVAL_S`, `MINIK_DDG_MIN_INTERVAL_S`, `MINIK_DDG_COOLDOWN_S` | `0.5`, `2.0`, `60.0` | Cross-worker search throttle and DuckDuckGo rate/circuit-breaker tuning |
+| `AGENT_EXEC_MODE`, `MINIK_DOCKER_IMAGE`, `MINIK_DOCKER_MEM`, `MINIK_DOCKER_CPUS` | `docker`, `python:3.12-slim`, `2g`, `2` | Sandbox mode and container resource limits |
+| `REDACT_SECRETS`, `STRICT_READ_BEFORE_EDIT`, `AGENT_LANG` | `1`, `1`, `auto` | Outbound secret scrubbing, SHA-256 edit locks, and response language (`auto \| en \| tr`) |
+| `MINIK_HOST`, `MINIK_PORT` | `0.0.0.0`, `8080` | Bind address and port for `server.py` |
+
+#### Web Server Endpoints (`server.py`)
+
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/me`
+- `GET /api/sessions`, `POST /api/sessions`, `GET /api/sessions/<id>`, `DELETE /api/sessions/<id>`
+- `POST /api/sessions/<id>/send`, `POST /api/sessions/<id>/stop`, `POST /api/sessions/<id>/permission`
+- `GET /api/sessions/<id>/stream` (SSE), `GET /api/sessions/<id>/payload`
+- `GET /api/memory`, `PUT /api/memory`
+
+</details>
+
+---
+
+## License
+
+MIT License — applies to the entire repository including the agent engine, Web Control Center, and `benchmarks/` harness evaluation suite (see [`LICENSE`](LICENSE) / [`LISANS`](LISANS)). Retention of the copyright and MIT license notice is required for any reuse or benchmark derivatives.

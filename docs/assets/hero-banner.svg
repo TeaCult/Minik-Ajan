@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" role="img" aria-label="Minik-Ajan v3.1 — Monolithic Autonomous Agent Engine">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14181b" />
+      <stop offset="55%" stop-color="#0f1315" />
+      <stop offset="100%" stop-color="#0a0c0e" />
+    </linearGradient>
+    <linearGradient id="top-rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#485e4e" />
+      <stop offset="45%" stop-color="#a7bbaa" />
+      <stop offset="100%" stop-color="#232b28" />
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#222a26" stroke-width="1" stroke-opacity="0.38" />
+    </pattern>
+  </defs>
+
+  <!-- Chassis -->
+  <rect x="1" y="1" width="1198" height="308" rx="14" fill="url(#bg-grad)" stroke="#2a322e" stroke-width="1.5" />
+  <rect x="2" y="2" width="1196" height="306" rx="13" fill="url(#grid)" />
+  <rect x="24" y="1.5" width="1152" height="2.5" rx="1.25" fill="url(#top-rule)" />
+
+  <!-- Left Identity Column -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <!-- Eyebrow Pill -->
+    <rect x="52" y="42" width="268" height="26" rx="5" fill="#171d1b" stroke="#313e37" stroke-width="1" />
+    <circle cx="68" cy="55" r="3.5" fill="#b8d0bc" />
+    <text x="80" y="59" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.1" fill="#a7bbaa">AUTONOMOUS AGENT ENGINE · v3.1</text>
+
+    <!-- Wordmark -->
+    <text x="50" y="128" font-size="56" font-weight="800" letter-spacing="-1.6" fill="#f3f4f1">MINIK<tspan fill="#a7bbaa">-</tspan>AJAN</text>
+
+    <!-- Subtitle -->
+    <text x="52" y="166" font-size="18" font-weight="500" fill="#dbe1dc">6th-Sense Meta-Cognition, Urgency-Criticality First &amp; Swarm Control</text>
+    <text x="52" y="194" font-size="14" fill="#929e97">Transparent 4-file Python engine for Docker-isolated cloud APIs and local GPU Ollama swarms.</text>
+  </g>
+
+  <!-- Micro-Spec Strip -->
+  <g font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" fill="#c7d0c9">
+    <rect x="52" y="232" width="150" height="32" rx="6" fill="#14191c" stroke="#2c3631" stroke-width="1" />
+    <text x="127" y="252" text-anchor="middle">4 FILES · 5.3K LOC</text>
+
+    <rect x="212" y="232" width="150" height="32" rx="6" fill="#14191c" stroke="#2c3631" stroke-width="1" />
+    <text x="287" y="252" text-anchor="middle">DOCKER / FOLDER</text>
+
+    <rect x="372" y="232" width="154" height="32" rx="6" fill="#14191c" stroke="#2c3631" stroke-width="1" />
+    <text x="449" y="252" text-anchor="middle">CLOUD + OLLAMA</text>
+
+    <rect x="536" y="232" width="144" height="32" rx="6" fill="#14191c" stroke="#2c3631" stroke-width="1" />
+    <text x="608" y="252" text-anchor="middle">MIT · PYTHON 3.11+</text>
+  </g>
+
+  <!-- Right Control-Plane Telemetry Card -->
+  <g>
+    <rect x="734" y="38" width="414" height="232" rx="10" fill="#121619" stroke="#2b3530" stroke-width="1.2" />
+
+    <!-- Card Header -->
+    <text x="754" y="62" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.2" fill="#89958e">CONTROL PLANE // 6 ORTHOGONAL SWITCHES</text>
+    <circle cx="1116" cy="58" r="3" fill="#b8d0bc" />
+    <line x1="752" y1="74" x2="1130" y2="74" stroke="#232c28" stroke-width="1" />
+
+    <!-- Register Rows -->
+    <g font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="12">
+      <!-- Row 1 -->
+      <text x="754" y="101" fill="#a7bbaa">/meta-cog</text>
+      <text x="848" y="101" fill="#e2e7e3">6th-Sense Jev Watchdog</text>
+      <text x="1128" y="101" text-anchor="end" font-size="10.5" fill="#7f9384">OK|WARN|ABORT</text>
+
+      <!-- Row 2 -->
+      <text x="754" y="131" fill="#a7bbaa">/urgency</text>
+      <text x="848" y="131" fill="#e2e7e3">Criticality-First Gates</text>
+      <text x="1128" y="131" text-anchor="end" font-size="10.5" fill="#7f9384">45 / 20 / 0%</text>
+
+      <!-- Row 3 -->
+      <text x="754" y="161" fill="#a7bbaa">/budget</text>
+      <text x="848" y="161" fill="#e2e7e3">Socket-Closing Clock</text>
+      <text x="1128" y="161" text-anchor="end" font-size="10.5" fill="#7f9384">30s / 120s</text>
+
+      <!-- Row 4 -->
+      <text x="754" y="191" fill="#a7bbaa">/fact-check</text>
+      <text x="848" y="191" fill="#e2e7e3">0ms URL Provenance</text>
+      <text x="1128" y="191" text-anchor="end" font-size="10.5" fill="#7f9384">GROUNDED</text>
+
+      <!-- Row 5 -->
+      <text x="754" y="221" fill="#a7bbaa">/swarm</text>
+      <text x="848" y="221" fill="#e2e7e3">Parallel Fan-Out</text>
+      <text x="1128" y="221" text-anchor="end" font-size="10.5" fill="#7f9384">VRAM &lt;90%</text>
+
+      <!-- Row 6 -->
+      <text x="754" y="251" fill="#a7bbaa">/turn-ctrl</text>
+      <text x="848" y="251" fill="#e2e7e3">Loop Guard + Inbox</text>
+      <text x="1128" y="251" text-anchor="end" font-size="10.5" fill="#7f9384">HARD STOP</text>
+    </g>
+  </g>
+</svg>
