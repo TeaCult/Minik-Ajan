@@ -1140,7 +1140,7 @@ class AgentSession:
                 self._parent_emit(ev_type, text, meta)
             except Exception:
                 pass
-        if os.getenv("MINIK_QUIET_STDOUT", "0") != "1":
+        if os.getenv("MINIK_QUIET_STDOUT", "0") != "1" and self._parent_emit is None:
             print(f"[{ts}] [{ev_type.upper()}] {text}", flush=True)
 
     def _build_system_prompt(self, sample_text: str = "") -> str:
@@ -1282,7 +1282,8 @@ class AgentSession:
         try:
             if self._stop_event.is_set():
                 raise RunCancelledError("Stopped by user.")
-            res = sub.send(f"[ROLE: {role} | ACCESS: {eff_mode}]\n{task}")
+            now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+            res = sub.send(f"[ROLE: {role} | ACCESS: {eff_mode} | CURRENT_TIME: {now_str}]\n{task}")
         finally:
             with self._state_lock:
                 self._active_subs.discard(sub)
@@ -1781,29 +1782,59 @@ class AgentSession:
         def _remaining_s() -> float | None:
             return None if turn_budget_s is None else (turn_budget_s - (time.perf_counter() - t_start))
 
-        def _force_budget_synthesis(reason: str) -> str:
-            """Deliver best verified answer immediately when time budget expires."""
-            self.emit("system", f"Time budget reached ({reason}); synthesizing best verified findings now.", {"status": "budget_reached"})
-            synth_msgs = list(self.messages) + [{
-                "role": "user",
-                "content": (
-                    f"SYSTEM CRITICAL DEADLINE ({reason}): Stop all tool calls immediately. "
-                    "In a concise, grounded response, synthesize the verified evidence gathered so far, "
-                    "explicitly flagging anything still unverified."
-                ),
-            }]
-            fast = call_ollama_fast_chat(synth_msgs, self.cfg, max_tokens=768, timeout=18, cancel_event=self._stop_event)
+        def _force_budget_synthesis(reason: str, reasoning_draft: str = "") -> str:
+            """Flatten gathered evidence into plain text and synthesize immediately with think=False on local Ollama."""
+            self.emit("system", f"Fast synthesis triggered ({reason}); compiling verified findings now.", {"status": "budget_reached"})
+            # Flatten messages (no OpenAI tool_calls dicts) so Ollama native /api/chat (think=False) always accepts it cleanly.
+            evidence_chunks: list[str] = []
+            for m in self.messages[-16:]:
+                r = m.get("role", "")
+                c = str(m.get("content") or "").strip()
+                if not c or r == "system":
+                    continue
+                if r == "tool":
+                    evidence_chunks.append(f"[TOOL {m.get('name', 'tool')}]: {c[:1600]}")
+                elif r == "user":
+                    evidence_chunks.append(f"[USER]: {c[:600]}")
+                elif r == "assistant":
+                    evidence_chunks.append(f"[ASSISTANT]: {c[:600]}")
+            if reasoning_draft:
+                evidence_chunks.append(f"[PARTIAL REASONING DRAFT]: {reasoning_draft[:1200]}")
+            transcript = "\n\n".join(evidence_chunks)[-12000:]
+            synth_msgs = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are finalizing an agent turn. Write a concise, well-structured, strictly grounded answer "
+                        "using ONLY verified facts present in the EVIDENCE below. Do NOT invent URLs, dates, or numbers. "
+                        "Tag claims [VERIFIED] or [UNVERIFIED] when fact-checking."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"ORIGINAL TASK:\n{user_text[:800]}\n\nREASON FOR IMMEDIATE WRAP-UP: {reason}\n\nEVIDENCE GATHERED:\n{transcript}\n\nDeliver the final grounded response now:",
+                },
+            ]
+            fast = call_ollama_fast_chat(synth_msgs, self.cfg, max_tokens=1024, timeout=22, cancel_event=self._stop_event)
             if fast is not None:
                 txt, u_fast, _ = fast
                 with self._state_lock:
                     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                         self.usage_totals[k] += u_fast.get(k, 0)
-                return txt or "Time budget reached before final synthesis."
+                if txt:
+                    return txt
             try:
-                r_fin, _ = call_llm(synth_msgs, [], self.cfg, max_tokens=1024, timeout=25, temperature=0.1, cancel_event=self._stop_event)
-                return (((r_fin.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() or "Time budget reached."
+                r_fin, _ = call_llm(synth_msgs, [], self.cfg, max_tokens=2048, timeout=25, temperature=0.1, cancel_event=self._stop_event)
+                m_fin = (r_fin.get("choices") or [{}])[0].get("message") or {}
+                txt = (m_fin.get("content") or "").strip()
+                if txt:
+                    return txt
+                rc_fin = (m_fin.get("reasoning_content") or m_fin.get("reasoning") or "").strip()
+                if rc_fin:
+                    return rc_fin[-1200:]
             except Exception as exc:
-                return f"Time budget reached ({reason}); synthesis skipped ({exc})."
+                return f"Synthesis fallback failed ({exc})."
+            return "Unable to produce synthesis before deadline."
 
         try:
             for step in range(1, self.max_steps + 1):
@@ -1832,7 +1863,7 @@ class AgentSession:
                         frac = rem / max(turn_budget_s or 1.0, 1.0)
                         if frac <= 0.20 and time_warn_stage < 2:
                             time_warn_stage = 2
-                            step_max_tokens = min(step_max_tokens, 1024)
+                            step_max_tokens = min(step_max_tokens, 2048)
                             self.messages.append({
                                 "role": "user",
                                 "content": f"URGENCY GATE 2 ({int(max(rem, 1))}s left): Stop spawning new searches or workers. Deliver the highest-priority verified facts NOW.",
@@ -1840,18 +1871,18 @@ class AgentSession:
                             self.emit("system", f"Urgency Gate 2 ({int(max(rem, 1))}s left) — converging on critical verified facts.")
                         elif frac <= 0.45 and time_warn_stage < 1:
                             time_warn_stage = 1
-                            step_max_tokens = min(step_max_tokens, 1536)
+                            step_max_tokens = min(step_max_tokens, 2560)
                             self.messages.append({
                                 "role": "user",
                                 "content": f"URGENCY GATE 1 ({int(max(rem, 1))}s left): Keep reasoning tight, prioritize critical findings first, skip tangents.",
                             })
                         elif time_warn_stage == 2:
-                            step_max_tokens = min(step_max_tokens, 1024)
+                            step_max_tokens = min(step_max_tokens, 2048)
                         elif time_warn_stage == 1:
-                            step_max_tokens = min(step_max_tokens, 1536)
+                            step_max_tokens = min(step_max_tokens, 2560)
                     else:
                         # /urgency ON with /budget OFF: still keep outputs crisp & critical-info-first
-                        step_max_tokens = min(step_max_tokens, 2048)
+                        step_max_tokens = min(step_max_tokens, 2560)
 
                 base_ctx_chars = workmem_chars if workmem_chars is not None else (self.context_limit_tokens * 4)
                 eff_limit_chars, step_max_tokens, gov_note = _RESOURCE_GOV.adjust_limits(self.cfg.get("url", ""), base_ctx_chars, step_max_tokens)
@@ -1926,6 +1957,11 @@ class AgentSession:
                     if self._drain_inbox():
                         # A live user steering message slipped in during this LLM turn — continue to address it!
                         continue
+                    rc_empty = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+                    if not content:
+                        # Thinking model exhausted max_tokens inside reasoning without writing content — rescue with fast non-thinking synthesis!
+                        content = _force_budget_synthesis("thinking exhausted output budget before final text", reasoning_draft=rc_empty)
+                        amsg["content"] = content
                     if tool_trace and self.double_check and self.allow_subagents and verify_rejections < 1:
                         ok_v, v_note, verified_py = verify_before_finish(self.runtime)
                         if not ok_v:
