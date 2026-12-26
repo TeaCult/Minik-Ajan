@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import uuid
 import zipfile
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -168,6 +169,87 @@ def is_tool_failure(out_str: str) -> bool:
     if _NONZERO_RC_RE.search(s):
         return True
     return False
+
+
+def _synthesize_intent_line(
+    content: str,
+    reasoning: str,
+    tool_calls: list[dict[str, Any]],
+    step: int,
+) -> str:
+    """Guarantee a concise '<doing this> in order to <why>' status line on every tool-calling turn."""
+    clean_c = next((ln.strip().lstrip("🔵*•- ").rstrip("*").strip() for ln in (content or "").splitlines() if ln.strip()), "")
+    if clean_c and re.search(r"\b(in order to|so that|to verify|için|amacıyla)\b", clean_c, flags=re.I):
+        return clean_c[:220]
+
+    actions: list[str] = []
+    reasons: list[str] = []
+    for tc in tool_calls[:3]:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name", "")).strip()
+        args = _parse_tool_args(fn.get("arguments", "{}"))
+        if not isinstance(args, dict):
+            args = {}
+        if name == "web_search":
+            q = str(args.get("query", "")).strip()[:50]
+            actions.append(f"Searching web for '{q}'" if q else "Searching the web")
+            reasons.append("gather live information")
+        elif name == "web_fetch_txt":
+            u = str(args.get("url", "")).strip()[:60]
+            actions.append(f"Fetching {u}" if u else "Fetching web page")
+            reasons.append("read source details")
+        elif name == "invoke_subagent":
+            r = str(args.get("role", "specialist")).strip()
+            actions.append(f"Delegating to sub-agent {r}")
+            reasons.append("run specialist analysis")
+        elif name in ("read_range", "file_outline", "grep_search", "find_files", "git_diff"):
+            p = str(args.get("path") or args.get("pattern") or args.get("query") or "").strip()[:50]
+            actions.append(f"Inspecting {p or name}")
+            reasons.append("understand current workspace state")
+        elif name in ("write", "edit"):
+            p = str(args.get("path", "")).strip()[:50]
+            actions.append(f"Updating {p or 'file'}")
+            reasons.append("apply the requested changes")
+        elif name in ("run_python_script", "run_shell_command", "run_shell_script"):
+            target = str(args.get("path") or args.get("cmd") or name).strip()[:50]
+            actions.append(f"Running {target}")
+            reasons.append("execute and verify behavior")
+        elif name == "timestamp":
+            actions.append("Checking current timestamp")
+            reasons.append("anchor time-sensitive lookup")
+        elif name == "finish":
+            actions.append("Finalizing task output")
+            reasons.append("deliver the verified summary")
+        else:
+            actions.append(f"Calling {name or 'tool'}")
+            reasons.append("advance the current step")
+
+    action_str = "; ".join(dict.fromkeys(actions)) or f"Running step {step}"
+    reason_str = clean_c[:120] if clean_c else ""
+    if not reason_str and reasoning:
+        first_r = next((ln.strip() for ln in reasoning.splitlines() if ln.strip()), "")[:120]
+        if first_r:
+            reason_str = first_r
+    if not reason_str:
+        reason_str = "; ".join(dict.fromkeys(reasons)) or "complete the task"
+    if re.search(r"\b(in order to|için|amacıyla)\b", reason_str, flags=re.I):
+        return reason_str[:220]
+    if clean_c:
+        return f"{action_str} in order to {clean_c[:130].rstrip('.')}"
+    return f"{action_str} in order to {reason_str.rstrip('.')}."
+
+
+def _ensure_reply_intent_header(summary: str) -> str:
+    """Ensure final assistant replies start with a concise '🔵 <doing this> in order to <why>' line."""
+    txt = (summary or "Done.").strip()
+    first = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")
+    if first.startswith("🔵"):
+        return txt
+    if re.search(r"\b(in order to|için|amacıyla)\b", first, flags=re.I) and len(first) <= 220:
+        rest = txt[len(first):].lstrip("\n")
+        clean_first = first.strip("* ")
+        return f"🔵 **{clean_first}**\n\n{rest}" if rest else f"🔵 **{clean_first}**"
+    return f"🔵 **Reporting results in order to answer your request.**\n\n{txt}"
 
 
 class _ToolLoopGuard:
@@ -567,9 +649,45 @@ class AgentSession:
         }
         self.status: str = "idle"
         self._stop_event = threading.Event()
+        self._inbox: queue.Queue[str] = queue.Queue()
+        self._emit_lock = threading.Lock()
         self._active_sub: AgentSession | None = None
+        self._parent_emit: Callable[[str, str, dict[str, Any] | None], None] | None = None
         self._load_if_exists()
         self._save_state()
+
+    def enqueue_user_message(self, text: str, emit_event: bool = True) -> bool:
+        """Slip a live user steering message into an active turn (and active sub-agent) without blocking."""
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        if emit_event:
+            self.emit("user", clean, {"steering": True})
+        self._inbox.put(clean)
+        sub = self._active_sub
+        if sub is not None:
+            sub.enqueue_user_message(clean, emit_event=False)
+        return True
+
+    def _drain_inbox(self) -> list[str]:
+        """Drain any queued live user steering messages into self.messages right before the next step."""
+        pulled: list[str] = []
+        while True:
+            try:
+                pulled.append(self._inbox.get_nowait())
+            except queue.Empty:
+                break
+        if pulled:
+            joined = "\n\n".join(pulled)
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "[LIVE USER MESSAGE SENT WHILE YOU ARE WORKING — read and incorporate immediately "
+                    "without ignoring the ongoing task]:\n" + joined
+                ),
+            })
+            self.emit("system", f"Applied live user steering ({len(pulled)} message{'s' if len(pulled) != 1 else ''}).", {"steering": True})
+        return pulled
 
     def request_stop(self) -> bool:
         """Signal the active turn (and any nested sub-agent or pending permission prompt) to stop immediately."""
@@ -668,8 +786,14 @@ class AgentSession:
         ep = self._events_path()
         if ep:
             try:
-                with open(ep, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                with self._emit_lock:
+                    with open(ep, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        if self._parent_emit is not None and ev_type in ("progress", "tool"):
+            try:
+                self._parent_emit(ev_type, text, meta)
             except Exception:
                 pass
         if os.getenv("MINIK_QUIET_STDOUT", "0") != "1":
@@ -692,6 +816,13 @@ class AgentSession:
         pinned = self.runtime.skills.format_pinned_for_prompt()
         parts = [
             base,
+            (
+                "LIVE STATUS & COMMUNICATION FORMAT (MANDATORY EVERY TURN):\n"
+                "- Before every tool call batch, include a concise one-line intent message in the exact format "
+                "`<doing this> in order to <why>` (for example: `Searching Turkey economy feeds in order to verify today's top headlines.`).\n"
+                "- Start every final reply with a one-liner `🔵 **<doing this> in order to <why>**` followed by a blank line.\n"
+                "- If a `[LIVE USER MESSAGE SENT WHILE YOU ARE WORKING]` message arrives mid-turn, adapt immediately to it."
+            ),
             f"Execution mode: {exec_desc}",
             f"Agent mode: {mode_desc}",
             f"Permission policy: {self.runtime.permission_policy}",
@@ -779,6 +910,7 @@ class AgentSession:
         # Share parent's permission_dir so interactive approve/deny prompts route to the active user UI/CLI!
         sub.runtime.permission_dir = self.runtime.permission_dir
         sub.runtime.skills.pinned = dict(self.runtime.skills.pinned)
+        sub._parent_emit = lambda t, txt, m: self.emit(t, f"[{role}] {txt}", m)
         self._active_sub = sub
         try:
             if self._stop_event.is_set():
@@ -1142,6 +1274,9 @@ class AgentSession:
                 if self._stop_event.is_set():
                     raise RunCancelledError("Stopped by user.")
 
+                # Slip any live mid-flight user steering messages straight into context before the next LLM call.
+                self._drain_inbox()
+
                 if len(self.runtime.skills.pinned) > pinned_count:
                     pinned_count = len(self.runtime.skills.pinned)
                     self._refresh_system_message(user_text)
@@ -1198,6 +1333,9 @@ class AgentSession:
 
                 # Clean direct conversational reply if no tool calls were requested
                 if not tool_calls:
+                    if self._drain_inbox():
+                        # A live user steering message slipped in during this LLM turn — continue to address it!
+                        continue
                     if tool_trace and self.double_check and self.allow_subagents and verify_rejections < 1:
                         ok_v, v_note, verified_py = verify_before_finish(self.runtime)
                         if not ok_v:
@@ -1218,19 +1356,14 @@ class AgentSession:
                             continue
                         self.emit("system", f"Double-check OK: {g_note}")
                     final_status = "completed"
-                    final_summary = content or "Done."
+                    final_summary = _ensure_reply_intent_header(content or "Done.") if self.allow_subagents else (content or "Done.")
                     self.emit("assistant", final_summary, {"llm_ms": round(llm_ms, 1)})
                     break
 
-                # Emit live progress narration when the assistant explains its action alongside tool_calls
-                if content:
-                    self.emit("progress", content, {"step": step, "llm_ms": round(llm_ms, 1)})
-                else:
-                    rc = (msg.get("reasoning_content") or "").strip()
-                    if rc:
-                        first_line = next((ln.strip() for ln in rc.splitlines() if ln.strip()), "")[:180]
-                        if first_line:
-                            self.emit("progress", f"Step {step}: {first_line}", {"step": step, "llm_ms": round(llm_ms, 1)})
+                # Always emit a live '<doing this> in order to <why>' progress line before every tool batch.
+                rc = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+                intent_line = _synthesize_intent_line(content, rc, tool_calls, step)
+                self.emit("progress", intent_line, {"step": step, "llm_ms": round(llm_ms, 1)})
 
                 finished = False
                 step_sigs: list[str] = []
@@ -1284,8 +1417,12 @@ class AgentSession:
                                     continue
                                 self.emit("system", f"Double-check OK: {g_note}")
                         final_status = req_status if req_status in ("completed", "failed", "blocked") else "completed"
-                        final_summary = req_summary or content or "Completed."
+                        raw_sum = req_summary or content or "Completed."
+                        final_summary = _ensure_reply_intent_header(raw_sum) if self.allow_subagents else raw_sum
                         self.messages.append({"role": "tool", "tool_call_id": call_id, "name": "finish", "content": f"Accepted ({final_status})."})
+                        if self._drain_inbox():
+                            # Live user message arrived right before finish — keep going to address it.
+                            continue
                         self.emit("assistant", final_summary, {"status": final_status, "verified_py": verified_py})
                         finished = True
                         break

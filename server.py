@@ -316,10 +316,14 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .feed { flex:1; overflow-y:auto; padding:18px 24px; display:flex; flex-direction:column; gap:10px; max-width:1200px; width:100%; margin:0 auto; }
 .msg { padding:11px 15px; border-radius:12px; max-width:90%; white-space:pre-wrap; word-break:break-word; }
 .msg.user { align-self:flex-end; background:var(--acc); color:#fff; }
+.msg.user.steering { border:1px dashed rgba(255,255,255,.7); }
 .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--bd); }
 .msg.slash, .msg.system { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--acc); font-size:12.5px; }
 .msg.team { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--ok); font-size:12.5px; }
-.msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); }
+.msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); font-weight:600; }
+.turn-tools { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:10px; padding:7px 11px; font-size:12px; }
+.turn-tools > summary { cursor:pointer; color:var(--mut); font-weight:600; user-select:none; }
+.turn-tools-body { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
 .working-bar { display:none; align-items:center; gap:8px; max-width:1200px; width:calc(100% - 48px); margin:0 auto 6px; padding:6px 12px; border-radius:8px; background:var(--card); font-size:12px; color:var(--mut); }
 .working-bar.show { display:flex; }
 .msg.error { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #ef4444; font-size:12.5px; }
@@ -467,7 +471,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 </aside>
 
 <script>
-let activeId = null, es = null, currentState = null, currentUser = null;
+let activeId = null, es = null, currentState = null, currentUser = null, curTurnTools = null;
 const $ = id => document.getElementById(id);
 
 function mk(tag, cls, text) {
@@ -517,15 +521,37 @@ async function loadMemory() {
 
 function renderEvent(ev) {
   const feed = $('feed');
+  const isSteering = Boolean(ev.meta && ev.meta.steering);
+  if ((ev.type === 'user' && !isSteering) || ev.type === 'assistant' || ev.type === 'slash') {
+    curTurnTools = null;
+  }
   if (ev.type === 'tool') {
+    if (!curTurnTools) {
+      const grp = mk('details', 'turn-tools');
+      const sum = mk('summary', '', 'Tools used in this turn (0 calls)');
+      const body = mk('div', 'turn-tools-body');
+      grp.append(sum, body);
+      grp._sum = sum; grp._body = body; grp._count = 0; grp._err = 0; grp._ms = 0;
+      curTurnTools = grp;
+      feed.append(grp);
+    }
     const d = mk('details', 'tool');
     d.append(mk('summary', '', `[${ev.ts}] ${ev.text}`));
     if (ev.meta && ev.meta.preview) d.append(mk('pre', '', ev.meta.preview));
-    feed.append(d);
+    curTurnTools._body.append(d);
+    curTurnTools._count += 1;
+    if (ev.meta && ev.meta.error) curTurnTools._err += 1;
+    curTurnTools._ms += Number(ev.meta?.elapsed_ms) || 0;
+    const errTxt = curTurnTools._err ? ` · ${curTurnTools._err} err` : '';
+    curTurnTools._sum.textContent = `Tools used in this turn (${curTurnTools._count} call${curTurnTools._count === 1 ? '' : 's'}${errTxt} · ${(curTurnTools._ms / 1000).toFixed(2)}s)`;
+    feed.append(curTurnTools);
   } else if (ev.type === 'usage') {
     feed.append(mk('div', 'msg system', `Telemetry: ${ev.text}`));
   } else if (ev.type === 'progress') {
     feed.append(mk('div', 'msg progress', `🔵 ${ev.text || ''}`));
+    if (curTurnTools) feed.append(curTurnTools);
+  } else if (ev.type === 'user' && isSteering) {
+    feed.append(mk('div', 'msg user steering', `[live] ${ev.text || ''}`));
   } else {
     feed.append(mk('div', `msg ${ev.type || 'system'}`, ev.text || ''));
   }
@@ -618,6 +644,7 @@ async function selectChat(id) {
   const data = await res.json();
   renderState(data.state);
   $('gitDiff').textContent = data.git_diff || '(none)';
+  curTurnTools = null;
   $('feed').replaceChildren();
   (data.events || []).forEach(renderEvent);
   updatePerm(data.pending_permission);
@@ -940,12 +967,29 @@ class MinikHandler(BaseHTTPRequestHandler):
                     sess.emit("slash", "No active run to stop.")
                 return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
 
-            def _worker() -> None:
-                lock = _SESSION_LOCKS.setdefault(_cache_key(user, sid), threading.Lock())
-                with lock:
-                    sess.send(text)
+            lock = _SESSION_LOCKS.setdefault(_cache_key(user, sid), threading.Lock())
+            # If the agent (or a sub-agent) is actively running, slip the user's message straight into its live inbox!
+            if not lock.acquire(blocking=False):
+                sess.enqueue_user_message(text)
+                return self._send_json({"ok": True, "injected": True})
 
-            threading.Thread(target=_worker, daemon=True).start()
+            def _worker(initial_text: str) -> None:
+                try:
+                    cur = initial_text
+                    while cur:
+                        sess.send(cur)
+                        # Catch any message that slipped into _inbox during the final microsecond before unlock
+                        leftover: list[str] = []
+                        while True:
+                            try:
+                                leftover.append(sess._inbox.get_nowait())
+                            except Exception:
+                                break
+                        cur = "\n\n".join(leftover) if (leftover and not sess._stop_event.is_set()) else ""
+                finally:
+                    lock.release()
+
+            threading.Thread(target=_worker, args=(text,), daemon=True).start()
             return self._send_json({"ok": True, "queued": True})
 
         self._send_json({"error": "not found"}, 404)
