@@ -238,7 +238,7 @@ def _next_search_order(has_serper: bool, has_brave: bool) -> list[str]:
 
 
 def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
-    """Resolve an API key from ~/.netrc for any matching host. Never prints secrets."""
+    """Resolve an API key from ~/.netrc for any matching host (with resilient fallback if another entry has non-RFC tokens)."""
     netrc_path = Path.home() / ".netrc"
     if not netrc_path.exists():
         return ""
@@ -248,6 +248,32 @@ def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
             auth = parsed.authenticators(host)
             if auth and auth[2]:
                 return auth[2].strip()
+    except Exception:
+        pass
+    # Resilient line/block parser: survives non-standard tokens in unrelated ~/.netrc entries.
+    try:
+        want = {h.lower() for h in hosts}
+        cur_host = ""
+        for raw_ln in netrc_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            toks = ln.split()
+            i = 0
+            while i < len(toks):
+                t = toks[i].lower()
+                if t == "machine" and i + 1 < len(toks):
+                    cur_host = toks[i + 1].lower()
+                    i += 2
+                elif t == "default":
+                    cur_host = "default"
+                    i += 1
+                elif t == "password" and i + 1 < len(toks):
+                    if cur_host in want:
+                        return toks[i + 1].strip().strip('"').strip("'")
+                    i += 2
+                else:
+                    i += 1
     except Exception:
         return ""
     return ""
