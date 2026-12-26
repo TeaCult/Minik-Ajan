@@ -1905,8 +1905,8 @@ class AgentSession:
                 elif r == "assistant":
                     evidence_chunks.append(f"[ASSISTANT]: {c[:600]}")
             if reasoning_draft:
-                evidence_chunks.append(f"[PARTIAL REASONING DRAFT]: {reasoning_draft[:1200]}")
-            transcript = "\n\n".join(evidence_chunks)[-12000:]
+                evidence_chunks.append(f"[PARTIAL REASONING DRAFT]: {reasoning_draft[:900]}")
+            transcript = "\n\n".join(evidence_chunks)[-4800:]
             synth_msgs = [
                 {
                     "role": "system",
@@ -1918,10 +1918,10 @@ class AgentSession:
                 },
                 {
                     "role": "user",
-                    "content": f"ORIGINAL TASK:\n{user_text[:800]}\n\nREASON FOR IMMEDIATE WRAP-UP: {reason}\n\nEVIDENCE GATHERED:\n{transcript}\n\nDeliver the final grounded response now:",
+                    "content": f"ORIGINAL TASK:\n{user_text[:600]}\n\nREASON FOR IMMEDIATE WRAP-UP: {reason}\n\nEVIDENCE GATHERED:\n{transcript}\n\nDeliver the final grounded response now:",
                 },
             ]
-            fast = call_ollama_fast_chat(synth_msgs, self.cfg, max_tokens=1024, timeout=22, cancel_event=self._stop_event)
+            fast = call_ollama_fast_chat(synth_msgs, self.cfg, max_tokens=512, timeout=28, cancel_event=self._stop_event)
             if fast is not None:
                 txt, u_fast, _ = fast
                 with self._state_lock:

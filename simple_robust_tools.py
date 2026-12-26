@@ -96,6 +96,147 @@ def _parse_rss_xml(xml_text: str, max_items: int = 20) -> str | None:
     return None
 
 
+_SEARCH_ROT_LOCK = threading.Lock()
+_SEARCH_ROT_IDX: int = 0
+_PROVIDER_COOLDOWN: dict[str, float] = {}
+_PROVIDER_NEXT_ALLOWED: dict[str, float] = {}
+_SEARCH_NEWS_RE = re.compile(r"\b(news|today|latest|202\d|december|aralık|son dakika|bugün|gündem|headlines)\b", flags=re.I)
+
+
+def _provider_ready(name: str, min_interval_s: float) -> float | None:
+    """Return wait seconds if provider is healthy, or None if on cooldown."""
+    now = time.monotonic()
+    with _SEARCH_ROT_LOCK:
+        if now < _PROVIDER_COOLDOWN.get(name, 0.0):
+            return None
+        wait_s = max(0.0, _PROVIDER_NEXT_ALLOWED.get(name, 0.0) - now)
+        if wait_s > 2.5:
+            return None
+        _PROVIDER_NEXT_ALLOWED[name] = max(now, _PROVIDER_NEXT_ALLOWED.get(name, 0.0)) + min_interval_s
+        return wait_s
+
+
+def _trip_provider(name: str, cooldown_s: float = 60.0) -> None:
+    with _SEARCH_ROT_LOCK:
+        _PROVIDER_COOLDOWN[name] = time.monotonic() + cooldown_s
+
+
+def _search_serper(query: str, num: int, is_tr: bool, api_key: str) -> list[str]:
+    wait_s = _provider_ready("serper", 0.35)
+    if wait_s is None:
+        return []
+    if wait_s > 0:
+        time.sleep(wait_s)
+    is_news = bool(_SEARCH_NEWS_RE.search(query))
+    endpoint = "https://google.serper.dev/news" if is_news else "https://google.serper.dev/search"
+    payload: dict[str, Any] = {"q": query, "num": num}
+    if is_tr:
+        payload["gl"] = "tr"
+        payload["hl"] = "tr"
+    try:
+        r = requests.post(
+            endpoint,
+            headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+            json=payload,
+            timeout=5.0,
+        )
+        if r.status_code != 200:
+            _trip_provider("serper", 120.0 if r.status_code in (401, 403, 429) else 45.0)
+            return []
+        data = r.json()
+        items = data.get("news") or data.get("organic") or []
+        out: list[str] = []
+        for it in items[:num]:
+            title = _strip_html_tags(str(it.get("title") or ""))
+            src = _strip_html_tags(str(it.get("source") or ""))
+            dt = _strip_html_tags(str(it.get("date") or ""))
+            snip = _strip_html_tags(str(it.get("snippet") or ""))[:320]
+            link = str(it.get("link") or "").strip()
+            lines = [f"Title: {title}"]
+            if src:
+                lines.append(f"Source: {src}")
+            if dt:
+                lines.append(f"Published: {dt}")
+            if snip:
+                lines.append(f"Snippet: {snip}")
+            if link:
+                lines.append(f"URL: {link}")
+            out.append("\n".join(lines) + "\n---")
+        return out
+    except Exception:
+        _trip_provider("serper", 45.0)
+        return []
+
+
+def _search_brave(query: str, num: int, is_tr: bool, api_key: str) -> list[str]:
+    wait_s = _provider_ready("brave", 1.05)  # Respect Brave free-tier 1 req/sec globally across parallel workers
+    if wait_s is None:
+        return []
+    if wait_s > 0:
+        time.sleep(wait_s)
+    is_news = bool(_SEARCH_NEWS_RE.search(query))
+    endpoint = "https://api.search.brave.com/res/v1/news/search" if is_news else "https://api.search.brave.com/res/v1/web/search"
+    params: dict[str, Any] = {"q": query, "count": min(num, 10)}
+    if is_tr:
+        params["country"] = "TR"
+        params["search_lang"] = "tr"
+    try:
+        r = requests.get(
+            endpoint,
+            headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+            params=params,
+            timeout=5.0,
+        )
+        if r.status_code != 200:
+            _trip_provider("brave", 120.0 if r.status_code in (401, 403, 429) else 45.0)
+            return []
+        data = r.json()
+        items = (data.get("results") if is_news else ((data.get("web") or {}).get("results"))) or []
+        out: list[str] = []
+        for it in items[:num]:
+            title = _strip_html_tags(str(it.get("title") or ""))
+            src = _strip_html_tags(str((it.get("meta_url") or {}).get("hostname") or it.get("source") or ""))
+            dt = _strip_html_tags(str(it.get("age") or it.get("page_age") or ""))
+            snip = _strip_html_tags(str(it.get("description") or ""))[:320]
+            link = str(it.get("url") or "").strip()
+            lines = [f"Title: {title}"]
+            if src:
+                lines.append(f"Source: {src}")
+            if dt:
+                lines.append(f"Published: {dt}")
+            if snip:
+                lines.append(f"Snippet: {snip}")
+            if link:
+                lines.append(f"URL: {link}")
+            out.append("\n".join(lines) + "\n---")
+        return out
+    except Exception:
+        _trip_provider("brave", 45.0)
+        return []
+
+
+def _get_api_key_env_or_netrc(env_name: str, netrc_fn) -> str:
+    val = os.getenv(env_name, "").strip()
+    if val:
+        return val
+    return netrc_fn()
+
+
+def _next_search_order(has_serper: bool, has_brave: bool) -> list[str]:
+    global _SEARCH_ROT_IDX
+    paid: list[str] = []
+    if has_serper:
+        paid.append("serper")
+    if has_brave:
+        paid.append("brave")
+    if len(paid) > 1:
+        with _SEARCH_ROT_LOCK:
+            idx = _SEARCH_ROT_IDX % len(paid)
+            _SEARCH_ROT_IDX += 1
+        paid = paid[idx:] + paid[:idx]
+    return paid + ["gnews", "ddg"]
+
+
 def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
     """Resolve an API key from ~/.netrc for any matching host. Never prints secrets."""
     netrc_path = Path.home() / ".netrc"
@@ -114,6 +255,14 @@ def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
 
 def get_openrouter_api_key_from_netrc() -> str:
     return get_api_key_from_netrc(("openrouter.ai", "openrouter", "api.openrouter.ai"))
+
+
+def get_brave_api_key_from_netrc() -> str:
+    return get_api_key_from_netrc(("api.search.brave.com", "brave.com", "brave-api"))
+
+
+def get_serper_api_key_from_netrc() -> str:
+    return get_api_key_from_netrc(("google.serper.dev", "serper.dev", "serper-dev"))
 
 
 def get_deepinfra_api_key_from_netrc() -> str:
@@ -179,6 +328,7 @@ SECRET_PATTERNS = [
     re.compile(r"hf_[A-Za-z0-9]{20,}"),
     re.compile(r"tskey-[A-Za-z0-9_-]{20,}"),
     re.compile(r"pdl_live_apikey_[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bBSA[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"(?i)(?<=\bpassword\s)\S{12,}"),
 ]
 
@@ -222,6 +372,14 @@ def load_dotenv_simple():
         or_key = get_openrouter_api_key_from_netrc()
         if or_key:
             os.environ["OPENROUTER_API_KEY"] = or_key
+    if not os.getenv("BRAVE_API_KEY", "").strip():
+        br_key = get_brave_api_key_from_netrc()
+        if br_key:
+            os.environ["BRAVE_API_KEY"] = br_key
+    if not os.getenv("SERPER_API_KEY", "").strip():
+        sp_key = get_serper_api_key_from_netrc()
+        if sp_key:
+            os.environ["SERPER_API_KEY"] = sp_key
 
 
 load_dotenv_simple()
@@ -1200,52 +1358,73 @@ class ToolRuntime:
     def web_search(self, query: str, num_results: str | int = "5") -> str:
         global _DDG_NEXT_ALLOWED, _DDG_COOLDOWN_UNTIL
         num = max(1, min(15, int(num_results)))
+        is_tr = bool(_TR_QUERY_RE.search(query))
+        serper_key = _get_api_key_env_or_netrc("SERPER_API_KEY", get_serper_api_key_from_netrc)
+        brave_key = _get_api_key_env_or_netrc("BRAVE_API_KEY", get_brave_api_key_from_netrc)
+        order = _next_search_order(bool(serper_key), bool(brave_key))
+
         results: list[str] = []
         headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"}
 
-        # 1) Globally rate-limited DuckDuckGo Lite with 60s circuit breaker on timeout/rate-limit
-        now = time.monotonic()
-        allow_ddg = False
-        with _DDG_LOCK:
-            if now >= _DDG_COOLDOWN_UNTIL:
-                wait_s = max(0.0, _DDG_NEXT_ALLOWED - now)
-                if wait_s <= 2.5:
-                    _DDG_NEXT_ALLOWED = max(now, _DDG_NEXT_ALLOWED) + _DDG_MIN_INTERVAL_S
-                    allow_ddg = True
-        if allow_ddg:
-            if wait_s > 0:
-                time.sleep(wait_s)
-            try:
-                from bs4 import BeautifulSoup
-
-                r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=3.0)
-                if r.status_code == 200 and "captcha" not in r.text.lower():
-                    soup = BeautifulSoup(r.text, "html.parser")
-                    links = soup.select("a.result-link")
-                    snippets = soup.select("td.result-snippet")
-                    for idx, a in enumerate(links[:num]):
-                        snip = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
-                        results.append(f"Title: {a.get_text(strip=True)}\nSnippet: {snip}\nURL: {a.get('href', '')}\n---")
-                else:
-                    with _DDG_LOCK:
-                        _DDG_COOLDOWN_UNTIL = time.monotonic() + _DDG_COOLDOWN_S
-            except Exception:
+        for prov in order:
+            if len(results) >= num:
+                break
+            need = num - len(results)
+            if prov == "serper" and serper_key:
+                got = _search_serper(query, need, is_tr, serper_key)
+                if got:
+                    results.extend(got)
+                    if len(results) >= min(3, num):
+                        break
+            elif prov == "brave" and brave_key:
+                got = _search_brave(query, need, is_tr, brave_key)
+                if got:
+                    results.extend(got)
+                    if len(results) >= min(3, num):
+                        break
+            elif prov == "gnews":
+                try:
+                    locale_qs = "hl=tr&gl=TR&ceid=TR:tr" if is_tr else "hl=en-US&gl=US&ceid=US:en"
+                    rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&{locale_qs}"
+                    r2 = requests.get(rss_url, headers=headers, timeout=4.5)
+                    if r2.status_code == 200:
+                        parsed_rss = _parse_rss_xml(r2.text, max_items=max(3, need))
+                        if parsed_rss:
+                            results.append(parsed_rss)
+                            break
+                except Exception:
+                    pass
+            elif prov == "ddg":
+                now = time.monotonic()
+                allow_ddg = False
+                wait_s = 0.0
                 with _DDG_LOCK:
-                    _DDG_COOLDOWN_UNTIL = time.monotonic() + _DDG_COOLDOWN_S
+                    if now >= _DDG_COOLDOWN_UNTIL:
+                        wait_s = max(0.0, _DDG_NEXT_ALLOWED - now)
+                        if wait_s <= 2.5:
+                            _DDG_NEXT_ALLOWED = max(now, _DDG_NEXT_ALLOWED) + _DDG_MIN_INTERVAL_S
+                            allow_ddg = True
+                if allow_ddg:
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                    try:
+                        from bs4 import BeautifulSoup
 
-        # 2) Fast locale-aware Google News RSS (auto-uses TR:tr for Turkish/Turkey queries) with parsed snippets & source
-        if len(results) < num:
-            try:
-                is_tr = bool(_TR_QUERY_RE.search(query))
-                locale_qs = "hl=tr&gl=TR&ceid=TR:tr" if is_tr else "hl=en-US&gl=US&ceid=US:en"
-                rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&{locale_qs}"
-                r2 = requests.get(rss_url, headers=headers, timeout=4.5)
-                if r2.status_code == 200:
-                    parsed_rss = _parse_rss_xml(r2.text, max_items=max(3, num - len(results)))
-                    if parsed_rss:
-                        results.append(parsed_rss)
-            except Exception:
-                pass
+                        r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=3.0)
+                        if r.status_code == 200 and "captcha" not in r.text.lower():
+                            soup = BeautifulSoup(r.text, "html.parser")
+                            links = soup.select("a.result-link")
+                            snippets = soup.select("td.result-snippet")
+                            for idx, a in enumerate(links[:need]):
+                                snip = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
+                                results.append(f"Title: {a.get_text(strip=True)}\nSnippet: {snip}\nURL: {a.get('href', '')}\n---")
+                        else:
+                            with _DDG_LOCK:
+                                _DDG_COOLDOWN_UNTIL = time.monotonic() + _DDG_COOLDOWN_S
+                    except Exception:
+                        with _DDG_LOCK:
+                            _DDG_COOLDOWN_UNTIL = time.monotonic() + _DDG_COOLDOWN_S
+
         return "\n".join(results[:num]) if results else "No results found"
 
     def web_fetch_txt(self, url: str, max_chars: str | int = "40000") -> str:
