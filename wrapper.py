@@ -15,7 +15,9 @@ Monolithic, lean agent engine shared identically by CLI (orchestrator.py) and We
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import os
 import queue
@@ -24,9 +26,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -144,6 +147,7 @@ class RunCancelledError(Exception):
 
 
 _NONZERO_RC_RE = re.compile(r"Return Code:\s*(?!0(?:\s|$))-?\d+")
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _MUTATING_TOOLS = {"write", "edit", "run_shell_command", "run_shell_script"}
 _WORKSPACE_SENSITIVE_TOOLS = {
     "run_shell_command",
@@ -155,6 +159,280 @@ _WORKSPACE_SENSITIVE_TOOLS = {
     "find_files",
     "git_diff",
 }
+
+
+class _LocalResourceGovernor:
+    """Local GPU VRAM + Ollama performance governor (auto no-op for remote cloud endpoints)."""
+
+    def __init__(self) -> None:
+        self._tps_samples: deque[float] = deque(maxlen=8)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def is_local_endpoint(url: str) -> bool:
+        try:
+            host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+            if not host:
+                return False
+            if host in ("localhost", "::1"):
+                return True
+            ip = ipaddress.ip_address(host)
+            return ip.is_loopback or ip.is_private
+        except ValueError:
+            return host.endswith(".local")
+
+    @classmethod
+    def ollama_base_url(cls, api_url: str) -> str:
+        if not cls.is_local_endpoint(api_url):
+            return ""
+        p = urllib.parse.urlparse(api_url)
+        return f"{p.scheme}://{p.netloc}" if (p.scheme and p.netloc) else ""
+
+    @staticmethod
+    def read_gpu_vram() -> dict[str, Any]:
+        # Fast Linux AMD sysfs read (<0.2ms, zero subprocess overhead)
+        try:
+            for card in sorted(Path("/sys/class/drm").glob("card*/device")):
+                tot_f = card / "mem_info_vram_total"
+                used_f = card / "mem_info_vram_used"
+                if tot_f.exists() and used_f.exists():
+                    tot = int(tot_f.read_text(encoding="utf-8").strip())
+                    used = int(used_f.read_text(encoding="utf-8").strip())
+                    if tot > 0:
+                        return {
+                            "available": True,
+                            "vendor": "amd",
+                            "used_gb": round(used / 1e9, 2),
+                            "total_gb": round(tot / 1e9, 2),
+                            "pct": round(100.0 * used / tot, 1),
+                        }
+        except Exception:
+            pass
+        # Optional NVIDIA fallback
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=1.5,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) == 2:
+                    used_mb, tot_mb = float(parts[0]), float(parts[1])
+                    if tot_mb > 0:
+                        return {
+                            "available": True,
+                            "vendor": "nvidia",
+                            "used_gb": round(used_mb / 1024.0, 2),
+                            "total_gb": round(tot_mb / 1024.0, 2),
+                            "pct": round(100.0 * used_mb / tot_mb, 1),
+                        }
+        except Exception:
+            pass
+        return {"available": False, "pct": None, "used_gb": None, "total_gb": None}
+
+    @classmethod
+    def read_ollama_ps(cls, api_url: str) -> list[dict[str, Any]]:
+        base = cls.ollama_base_url(api_url)
+        if not base:
+            return []
+        try:
+            r = _HTTP_SESSION.get(f"{base}/api/ps", timeout=1.5)
+            if r.status_code == 200:
+                return r.json().get("models") or []
+        except Exception:
+            pass
+        return []
+
+    def record_tps(self, completion_tokens: int, elapsed_ms: float) -> None:
+        if completion_tokens > 0 and elapsed_ms > 10.0:
+            tps = completion_tokens / (elapsed_ms / 1000.0)
+            with self._lock:
+                self._tps_samples.append(tps)
+
+    def avg_tps(self) -> float | None:
+        with self._lock:
+            if not self._tps_samples:
+                return None
+            return round(sum(self._tps_samples) / len(self._tps_samples), 1)
+
+    def snapshot(self, api_url: str) -> dict[str, Any]:
+        is_local = self.is_local_endpoint(api_url)
+        if not is_local:
+            return {"local": False, "vram_pct": None, "vram_used_gb": None, "vram_total_gb": None, "avg_tps": self.avg_tps(), "loaded_models": []}
+        gpu = self.read_gpu_vram()
+        ps_models = self.read_ollama_ps(api_url)
+        return {
+            "local": True,
+            "vram_pct": gpu.get("pct"),
+            "vram_used_gb": gpu.get("used_gb"),
+            "vram_total_gb": gpu.get("total_gb"),
+            "avg_tps": self.avg_tps(),
+            "loaded_models": [str(m.get("name", "")) for m in ps_models],
+        }
+
+    def recommend_parallel_workers(self, api_url: str, requested: int) -> tuple[int, str, bool]:
+        """Return (allowed_workers, reason, vram_critical_90pct)."""
+        req = max(1, int(requested))
+        hard_cap = max(1, min(12, int(os.getenv("MINIK_MAX_PARALLEL_WORKERS", "6"))))
+        if not self.is_local_endpoint(api_url):
+            return min(req, hard_cap), "remote cloud API (VRAM check skipped)", False
+        gpu = self.read_gpu_vram()
+        pct = gpu.get("pct")
+        if pct is None:
+            return min(req, 3), "local endpoint (GPU sysfs unavailable; conservative cap=3)", False
+        if pct >= 90.0:
+            return 1, f"VRAM {pct:.1f}% >= 90% hard ceiling (parallel fan-out blocked to prevent crash)", True
+        if pct >= 85.0:
+            return 1, f"VRAM {pct:.1f}% >= 85% (serialized to 1 worker for headroom)", False
+        if pct >= 75.0:
+            return min(req, 2), f"VRAM {pct:.1f}% (75-85% band; capped at 2 parallel workers)", False
+        return min(req, hard_cap), f"VRAM {pct:.1f}% ({gpu['used_gb']}/{gpu['total_gb']} GB) healthy", False
+
+    def adjust_limits(self, api_url: str, base_ctx_chars: int, base_max_tokens: int) -> tuple[int, int, str | None]:
+        """Adapt compaction threshold and max_tokens on local GPUs under VRAM/speed pressure (no-op on cloud)."""
+        if not self.is_local_endpoint(api_url):
+            return base_ctx_chars, base_max_tokens, None
+        gpu = self.read_gpu_vram()
+        pct = gpu.get("pct")
+        tps = self.avg_tps()
+        if pct is not None and pct >= 85.0:
+            return int(base_ctx_chars * 0.65), min(base_max_tokens, 1024), f"VRAM {pct:.1f}% high -> tightened compaction & max_tokens=1024"
+        if (pct is not None and pct >= 80.0) or (tps is not None and tps < 18.0):
+            why = f"VRAM {pct:.1f}%" if (pct is not None and pct >= 80.0) else f"speed {tps:.1f} t/s"
+            return int(base_ctx_chars * 0.80), min(base_max_tokens, 2048), f"{why} -> tightened compaction & max_tokens=2048"
+        return base_ctx_chars, base_max_tokens, None
+
+
+_RESOURCE_GOV = _LocalResourceGovernor()
+
+
+def call_ollama_fast_chat(
+    messages: list[dict[str, Any]],
+    cfg: dict[str, str],
+    max_tokens: int = 256,
+    timeout: int = 18,
+    json_mode: bool = False,
+    model_override: str = "",
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict[str, int], float] | None:
+    """Fast local Ollama /api/chat helper with think=False (returns None if not local Ollama)."""
+    base = _LocalResourceGovernor.ollama_base_url(cfg.get("url", ""))
+    if not base:
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelledError("Stopped by user.")
+    payload: dict[str, Any] = {
+        "model": model_override or cfg["model"],
+        "messages": messages,
+        "stream": False,
+        "think": False,
+        "options": {"num_predict": max_tokens, "temperature": 0.0},
+    }
+    if json_mode:
+        payload["format"] = "json"
+    t0 = time.perf_counter()
+    try:
+        r = _HTTP_SESSION.post(f"{base}/api/chat", json=payload, timeout=timeout)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        txt = ((data.get("message") or {}).get("content") or "").strip()
+        p_tok = int(data.get("prompt_eval_count") or 0)
+        c_tok = int(data.get("eval_count") or 0)
+        _RESOURCE_GOV.record_tps(c_tok, elapsed_ms)
+        return txt, {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}, elapsed_ms
+    except Exception:
+        return None
+
+
+def _extract_urls(text: str) -> set[str]:
+    return {u.rstrip(".,;:)") for u in _URL_RE.findall(text or "")}
+
+
+def check_tool_grounding(name: str, args: Any, known_urls: set[str]) -> str | None:
+    """Tier-1 0ms deterministic critic guard against Google News redirects and fabricated URLs."""
+    if name != "web_fetch_txt" or not isinstance(args, dict):
+        return None
+    url = str(args.get("url") or "").strip()
+    if not url:
+        return None
+    low = url.lower()
+    if "news.google.com" in low:
+        return (
+            "ERROR: CRITIC_GROUNDING_BLOCK — Do not fetch news.google.com redirect URLs; "
+            "cite their headline, outlet, and date directly from web_search."
+        )
+    # Direct public RSS/XML feed URLs are allowed as primary seed sources.
+    is_rss = low.endswith((".rss", ".xml")) or "/rss" in low or "feed" in low
+    if not is_rss and known_urls:
+        clean_u = url.rstrip(".,;:)")
+        if clean_u not in known_urls and not any(clean_u.startswith(k) or k.startswith(clean_u) for k in known_urls):
+            return (
+                f"ERROR: CRITIC_GROUNDING_BLOCK — URL '{url[:90]}' never appeared in any web_search/RSS output or prompt. "
+                "Do not fabricate URLs; only fetch verified URLs from tool results."
+            )
+    return None
+
+
+def run_meta_critic(
+    goal: str,
+    step: int,
+    rem_s: float | None,
+    vram_pct: float | None,
+    trace_digest: str,
+    cfg: dict[str, str],
+    cancel_event: threading.Event | None = None,
+) -> tuple[dict[str, str], dict[str, int], float]:
+    """Tier-2 Jev-style fast meta-cognitive critic returning {'health': ok|warn|abort, 'issue', 'steer'}."""
+    critic_model = os.getenv("CRITIC_MODEL", "").strip() or cfg["model"]
+    sys_p = (
+        "You are an independent Meta-Cognitive Watchdog auditing an AI agent mid-run. "
+        "Reply ONLY with strict JSON: {\"health\":\"ok\"|\"warn\"|\"abort\",\"issue\":\"<=18 words\",\"steer\":\"<=20 words\"}. "
+        "Use 'ok' if progress is grounded and healthy. "
+        "Use 'warn' with actionable 'steer' if the agent is drifting, repeating searches, ignoring user constraints, or asserting unverified dates/numbers. "
+        "Use 'abort' ONLY for fatal hallucination, fabricated evidence, or irrerecoverable failure loops."
+    )
+    meta_hdr = f"Step={step} | TimeLeft={f'{rem_s:.0f}s' if rem_s is not None else 'unlimited'} | VRAM={f'{vram_pct:.1f}%' if vram_pct is not None else 'cloud'}"
+    user_p = f"GOAL: {goal[:450]}\nSTATE: {meta_hdr}\nRECENT TRACE:\n{trace_digest[:1600]}"
+    msgs = [{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}]
+
+    # Prefer sub-second non-thinking local Ollama /api/chat when local; fallback to standard call_llm for cloud.
+    fast = call_ollama_fast_chat(msgs, cfg, max_tokens=160, timeout=14, json_mode=True, model_override=critic_model, cancel_event=cancel_event)
+    usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    elapsed_ms = 0.0
+    raw = ""
+    if fast is not None:
+        raw, usage, elapsed_ms = fast
+    else:
+        try:
+            c_cfg = dict(cfg, model=critic_model)
+            resp, elapsed_ms = call_llm(msgs, [], c_cfg, max_tokens=200, timeout=20, temperature=0.0, cancel_event=cancel_event)
+            raw = ((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            u = resp.get("usage") or {}
+            usage = {
+                "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                "completion_tokens": int(u.get("completion_tokens") or 0),
+                "total_tokens": int(u.get("total_tokens") or 0),
+            }
+        except RunCancelledError:
+            raise
+        except Exception:
+            return {"health": "ok", "issue": "critic unavailable", "steer": ""}, usage, elapsed_ms
+
+    try:
+        m = re.search(r"\{.*\}", raw, flags=re.S)
+        obj = json.loads(m.group(0) if m else raw)
+        health = str(obj.get("health", "ok")).strip().lower()
+        if health not in ("ok", "warn", "abort"):
+            health = "ok"
+        return {
+            "health": health,
+            "issue": str(obj.get("issue") or "")[:180].strip(),
+            "steer": str(obj.get("steer") or "")[:200].strip(),
+        }, usage, elapsed_ms
+    except Exception:
+        return {"health": "ok", "issue": "", "steer": ""}, usage, elapsed_ms
 
 
 def is_tool_failure(out_str: str) -> bool:
@@ -257,6 +535,7 @@ class _ToolLoopGuard:
         self.workspace_epoch: int = 0
         self.recent_sigs: list[str] = []
         self.failed_sigs: Counter[str] = Counter()
+        self.transient_sigs: Counter[str] = Counter()
         self.step_batches: list[tuple[tuple[str, ...], bool]] = []
         self.consecutive_failed_calls: int = 0
         self.total_loop_blocks: int = 0
@@ -268,7 +547,9 @@ class _ToolLoopGuard:
 
     def pre_check(self, name: str, sig: str) -> str | None:
         """Return a hard block error before executing the tool if it is already looping."""
-        if self.failed_sigs[sig] >= 1:
+        # Allow 1 retry on transient network timeouts, but block hard failures (404/empty/syntax) on 1st repeat.
+        hard_fails = self.failed_sigs[sig] - self.transient_sigs[sig]
+        if hard_fails >= 1 or self.failed_sigs[sig] >= 2:
             self.total_loop_blocks += 1
             return (
                 f"ERROR: LOOP_BLOCKED — identical failing '{name}' call already failed "
@@ -283,10 +564,12 @@ class _ToolLoopGuard:
             )
         return None
 
-    def record(self, name: str, sig: str, failed: bool, blocked: bool = False) -> None:
+    def record(self, name: str, sig: str, failed: bool, blocked: bool = False, transient: bool = False) -> None:
         self.recent_sigs.append(sig)
         if failed or blocked:
             self.failed_sigs[sig] += 1
+            if transient and not blocked:
+                self.transient_sigs[sig] += 1
             self.consecutive_failed_calls += 1
         else:
             self.consecutive_failed_calls = 0
@@ -607,6 +890,15 @@ class AgentSession:
         memory_file: Path | None = None,
         context_limit_tokens: int = 25_000,
         double_check: bool = True,
+        meta_cog_enabled: bool | None = None,
+        fact_check_enabled: bool | None = None,
+        urgency_enabled: bool | None = None,
+        budget_enabled: bool | None = None,
+        classic_budget_s: int = 30,
+        swarm_budget_s: int = 120,
+        budget_override_s: int | None = None,
+        swarm_mode: str | None = None,
+        turn_control_enabled: bool | None = None,
     ):
         self.session_id = session_id or f"chat_{uuid.uuid4().hex[:8]}"
         self.user_id = re.sub(r"[^a-zA-Z0-9_-]", "", user_id or "local") or "local"
@@ -620,6 +912,17 @@ class AgentSession:
             self.memory_file.parent.mkdir(parents=True, exist_ok=True)
         self.context_limit_tokens = max(2000, min(250_000, int(context_limit_tokens or 25_000)))
         self.double_check: bool = bool(double_check)
+        # 6 orthogonal, independently toggleable control switches:
+        self.meta_cog_enabled: bool = (os.getenv("MINIK_META_COG", "1") != "0") if meta_cog_enabled is None else bool(meta_cog_enabled)
+        self.fact_check_enabled: bool = (os.getenv("MINIK_FACT_CHECK", "1") != "0") if fact_check_enabled is None else bool(fact_check_enabled)
+        self.urgency_enabled: bool = (os.getenv("MINIK_URGENCY", "1") != "0") if urgency_enabled is None else bool(urgency_enabled)
+        self.budget_enabled: bool = (os.getenv("MINIK_DEFAULT_BUDGET", "1") != "0") if budget_enabled is None else bool(budget_enabled)
+        self.classic_budget_s: int = max(5, min(3600, int(os.getenv("MINIK_CLASSIC_BUDGET_S", str(classic_budget_s)))))
+        self.swarm_budget_s: int = max(15, min(3600, int(os.getenv("MINIK_SWARM_BUDGET_S", str(swarm_budget_s)))))
+        self.budget_override_s: int | None = int(budget_override_s) if budget_override_s is not None else None
+        raw_sw = (swarm_mode if swarm_mode is not None else os.getenv("MINIK_SWARM_MODE", "auto")).strip().lower()
+        self.swarm_mode: str = raw_sw if raw_sw in ("on", "off", "auto") else "auto"
+        self.turn_control_enabled: bool = (os.getenv("MINIK_TURN_CONTROL", "1") != "0") if turn_control_enabled is None else bool(turn_control_enabled)
         self.title = title
         self.max_steps = max_steps
         self.allow_subagents = allow_subagents
@@ -644,21 +947,38 @@ class AgentSession:
         self._stop_event = threading.Event()
         self._inbox: queue.Queue[str] = queue.Queue()
         self._emit_lock = threading.Lock()
-        self._active_sub: AgentSession | None = None
+        self._state_lock = threading.Lock()
+        self._active_subs: set[AgentSession] = set()
         self._parent_emit: Callable[[str, str, dict[str, Any] | None], None] | None = None
         self._load_if_exists()
+        self._sync_mode_skills()
         self._save_state()
 
+    def _sync_mode_skills(self) -> None:
+        """Keep mode-backed skills (fact-check, swarm-research) cleanly synced with their toggles."""
+        self.runtime.skills.refresh()
+        if self.fact_check_enabled:
+            if "fact-check" in self.runtime.skills.index:
+                self.runtime.skills.load("fact-check")
+        else:
+            self.runtime.skills.pinned.pop("fact-check", None)
+        if self.swarm_mode == "on":
+            if "swarm-research" in self.runtime.skills.index:
+                self.runtime.skills.load("swarm-research")
+        else:
+            self.runtime.skills.pinned.pop("swarm-research", None)
+
     def enqueue_user_message(self, text: str, emit_event: bool = True) -> bool:
-        """Slip a live user steering message into an active turn (and active sub-agent) without blocking."""
+        """Slip a live user steering message into an active turn (and all active sub-agents) without blocking."""
         clean = (text or "").strip()
         if not clean:
             return False
         if emit_event:
             self.emit("user", clean, {"steering": True})
         self._inbox.put(clean)
-        sub = self._active_sub
-        if sub is not None:
+        with self._state_lock:
+            subs = list(self._active_subs)
+        for sub in subs:
             sub.enqueue_user_message(clean, emit_event=False)
         return True
 
@@ -683,11 +1003,12 @@ class AgentSession:
         return pulled
 
     def request_stop(self) -> bool:
-        """Signal the active turn (and any nested sub-agent or pending permission prompt) to stop immediately."""
-        was_running = self.status == "running" or self._active_sub is not None
+        """Signal the active turn (and all nested parallel sub-agents or pending permission prompts) to stop immediately."""
+        with self._state_lock:
+            subs = list(self._active_subs)
+        was_running = self.status == "running" or bool(subs)
         self._stop_event.set()
-        sub = self._active_sub
-        if sub is not None:
+        for sub in subs:
             sub.request_stop()
         # Unblock any pending UI permission prompt cleanly if waiting
         try:
@@ -724,6 +1045,26 @@ class AgentSession:
                     self.max_steps = max(3, min(200, int(st["max_steps"])))
                 if "double_check" in st:
                     self.double_check = bool(st["double_check"])
+                if "meta_cog_enabled" in st:
+                    self.meta_cog_enabled = bool(st["meta_cog_enabled"])
+                elif "critic_enabled" in st:
+                    self.meta_cog_enabled = bool(st["critic_enabled"])
+                if "fact_check_enabled" in st:
+                    self.fact_check_enabled = bool(st["fact_check_enabled"])
+                if "urgency_enabled" in st:
+                    self.urgency_enabled = bool(st["urgency_enabled"])
+                if "budget_enabled" in st:
+                    self.budget_enabled = bool(st["budget_enabled"])
+                if st.get("classic_budget_s"):
+                    self.classic_budget_s = max(5, min(3600, int(st["classic_budget_s"])))
+                if st.get("swarm_budget_s"):
+                    self.swarm_budget_s = max(15, min(3600, int(st["swarm_budget_s"])))
+                if "budget_override_s" in st:
+                    self.budget_override_s = int(st["budget_override_s"]) if st["budget_override_s"] is not None else None
+                if st.get("swarm_mode") in ("on", "off", "auto"):
+                    self.swarm_mode = st["swarm_mode"]
+                if "turn_control_enabled" in st:
+                    self.turn_control_enabled = bool(st["turn_control_enabled"])
                 if isinstance(st.get("usage_totals"), dict):
                     self.usage_totals.update(st["usage_totals"])
                 for sk in st.get("pinned_skills") or []:
@@ -753,6 +1094,16 @@ class AgentSession:
             "context_est_tokens": cur_ctx_tokens,
             "max_steps": self.max_steps,
             "double_check": self.double_check,
+            "meta_cog_enabled": self.meta_cog_enabled,
+            "fact_check_enabled": self.fact_check_enabled,
+            "urgency_enabled": self.urgency_enabled,
+            "budget_enabled": self.budget_enabled,
+            "classic_budget_s": self.classic_budget_s,
+            "swarm_budget_s": self.swarm_budget_s,
+            "budget_override_s": self.budget_override_s,
+            "swarm_mode": self.swarm_mode,
+            "turn_control_enabled": self.turn_control_enabled,
+            "resource": _RESOURCE_GOV.snapshot(self.cfg.get("url", "")),
             "has_payload": (self.workspace_dir / "PAYLOAD.zip").exists(),
             "execution_mode": self.runtime.execution_mode,
             "container_name": self.runtime.container_name,
@@ -807,20 +1158,27 @@ class AgentSession:
         )
         skill_idx = self.runtime.skills.format_index_for_prompt()
         pinned = self.runtime.skills.format_pinned_for_prompt()
-        parts = [
-            base,
-            (
+        parts = [base]
+        if self.turn_control_enabled:
+            parts.append(
                 "LIVE STATUS & COMMUNICATION FORMAT (MANDATORY EVERY TURN):\n"
                 "- Before every tool call batch, include a concise one-line intent message in the exact format "
                 "`<doing this> in order to <why>` (for example: `Searching Turkey economy feeds in order to verify today's top headlines.`).\n"
                 "- Start every final reply with a one-liner `🔵 **<doing this> in order to <why>**` followed by a blank line.\n"
                 "- If a `[LIVE USER MESSAGE SENT WHILE YOU ARE WORKING]` message arrives mid-turn, adapt immediately to it."
-            ),
+            )
+        if self.urgency_enabled:
+            parts.append(
+                "URGENCY & CRITICAL-INFO-FIRST MODE (ON):\n"
+                "- Lead with the highest-impact verified facts first; skip filler, redundant searches, and long tangents.\n"
+                "- Compress thinking and converge quickly whenever time-budget gates warn you."
+            )
+        parts.extend([
             f"Execution mode: {exec_desc}",
             f"Agent mode: {mode_desc}",
             f"Permission policy: {self.runtime.permission_policy}",
             skill_idx,
-        ]
+        ])
         mem_txt = self.read_user_memory()
         if mem_txt:
             parts.append(f"USER LONG-TERM MEMORY (user={self.user_id}, persists across chats):\n{mem_txt[:4000]}")
@@ -872,8 +1230,15 @@ class AgentSession:
         else:
             self.messages.insert(0, sys_msg)
 
-    # ---- Sub-Agent & Teamwork Orchestration (Permission-Inheriting) ----
-    def spawn_subagent(self, role: str, task: str, access: str = "read_only", max_steps: int = 12) -> str:
+    # ---- Sub-Agent & Teamwork Orchestration (Permission-Inheriting + VRAM-Gated Parallel) ----
+    def spawn_subagent(
+        self,
+        role: str,
+        task: str,
+        access: str = "read_only",
+        max_steps: int = 12,
+        budget_s: int | None = None,
+    ) -> str:
         """Run an isolated team member inheriting parent's workspace, container, and permission policy (never escalating)."""
         # Security invariant: team member can NEVER escalate to edit if parent is in /plan mode!
         eff_mode = "edit" if (access == "edit" and self.runtime.agent_mode == "edit") else "plan"
@@ -881,13 +1246,13 @@ class AgentSession:
             self.runtime.ensure_docker_container()
         self.emit(
             "team",
-            f"Spawning team member [{role}] (access={eff_mode}, perm={self.runtime.permission_policy}, mode={self.runtime.execution_mode}): {task[:140]}",
+            f"Spawning team member [{role}] (access={eff_mode}, perm={self.runtime.permission_policy}, budget={budget_s or 'auto'}s): {task[:140]}",
             {"role": role, "access": eff_mode, "permission_policy": self.runtime.permission_policy},
         )
         sub = AgentSession(
             workspace_dir=self.workspace_dir,
             session_dir=None,  # isolated ephemeral context
-            session_id=f"{self.session_id}_{role.lower()[:8]}",
+            session_id=f"{self.session_id}_{role.lower()[:8]}_{uuid.uuid4().hex[:4]}",
             execution_mode=self.runtime.execution_mode,
             agent_mode=eff_mode,
             permission_policy=self.runtime.permission_policy,
@@ -899,27 +1264,38 @@ class AgentSession:
             user_id=self.user_id,
             memory_file=self.memory_file,
             context_limit_tokens=self.context_limit_tokens,
+            double_check=False,
+            meta_cog_enabled=False,  # parent runs Jev meta-cognition over returned worker briefs
+            fact_check_enabled=self.fact_check_enabled,  # inherits Tier-1 0ms URL grounding guard
+            urgency_enabled=self.urgency_enabled,
+            budget_enabled=self.budget_enabled,
+            budget_override_s=budget_s,
+            swarm_mode="off",  # leaf workers never recursively spawn sub-agents
+            turn_control_enabled=self.turn_control_enabled,
         )
         # Share parent's permission_dir so interactive approve/deny prompts route to the active user UI/CLI!
         sub.runtime.permission_dir = self.runtime.permission_dir
         sub.runtime.skills.pinned = dict(self.runtime.skills.pinned)
         sub._parent_emit = lambda t, txt, m: self.emit(t, f"[{role}] {txt}", m)
-        self._active_sub = sub
+        with self._state_lock:
+            self._active_subs.add(sub)
         try:
             if self._stop_event.is_set():
                 raise RunCancelledError("Stopped by user.")
             res = sub.send(f"[ROLE: {role} | ACCESS: {eff_mode}]\n{task}")
         finally:
-            self._active_sub = None
-        # Fold telemetry & modified files back into parent
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens", "llm_calls", "tool_calls", "failed_tool_calls"):
-            self.usage_totals[k] += sub.usage_totals.get(k, 0)
-        self.usage_totals["estimated_cost_usd"] = round(
-            self.usage_totals["estimated_cost_usd"] + sub.usage_totals.get("estimated_cost_usd", 0.0), 6
-        )
-        for mf in sub.runtime.modified_files:
-            if mf not in self.runtime.modified_files:
-                self.runtime.modified_files.append(mf)
+            with self._state_lock:
+                self._active_subs.discard(sub)
+        # Fold telemetry & modified files back into parent (thread-safe for parallel fan-out)
+        with self._state_lock:
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens", "llm_calls", "tool_calls", "failed_tool_calls"):
+                self.usage_totals[k] += sub.usage_totals.get(k, 0)
+            self.usage_totals["estimated_cost_usd"] = round(
+                self.usage_totals["estimated_cost_usd"] + sub.usage_totals.get("estimated_cost_usd", 0.0), 6
+            )
+            for mf in sub.runtime.modified_files:
+                if mf not in self.runtime.modified_files:
+                    self.runtime.modified_files.append(mf)
         self.emit(
             "team",
             f"Team member [{role}] finished ({res['status']}, cost=${sub.usage_totals['estimated_cost_usd']:.5f}): {res['summary'][:220]}",
@@ -1067,17 +1443,26 @@ class AgentSession:
             msg = (
                 "Slash commands: `/plan` (read-only), `/edit` (full), `/docker` (default container), `/folder` (local folder), "
                 "`/compact` (shrink context), `/new` (fresh thread), `/learn <name> [notes]` (save SKILL.md), "
-                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/verify [on|off]`, `/pack`, `/stop`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
+                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/verify [on|off]`, "
+                "`/meta-cog [on|off]`, `/fact-check [on|off]`, `/urgency [on|off]`, `/budget [off|auto|<sec>]`, "
+                "`/swarm-research [on|off|auto]`, `/turn-control [on|off]`, `/pack`, `/stop`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
                 f"Available skills: {', '.join('/' + s for s in skills) or '(none)'}"
             )
             self.emit("slash", msg)
             return True, {"status": "completed", "summary": msg}
 
         if cmd == "status":
+            res_snap = _RESOURCE_GOV.snapshot(self.cfg.get("url", ""))
+            vram_s = f"{res_snap['vram_pct']:.1f}% ({res_snap['vram_used_gb']}/{res_snap['vram_total_gb']} GB)" if res_snap.get("vram_pct") is not None else ("cloud" if not res_snap.get("local") else "n/a")
+            b_str = "OFF" if not self.budget_enabled else (f"{self.budget_override_s}s" if self.budget_override_s else f"{self.classic_budget_s}s/{self.swarm_budget_s}s")
             msg = (
                 f"mode={self.runtime.execution_mode} (container={self.runtime.container_name or 'lazy'}) | "
                 f"agent={self.runtime.agent_mode} | perm={self.runtime.permission_policy} | "
                 f"provider={self.cfg['provider']}/{self.cfg['model']} | "
+                f"meta-cog={'ON' if self.meta_cog_enabled else 'OFF'} | fact-check={'ON' if self.fact_check_enabled else 'OFF'} | "
+                f"urgency={'ON' if self.urgency_enabled else 'OFF'} | budget={b_str} | "
+                f"swarm={self.swarm_mode.upper()} | turn-ctrl={'ON' if self.turn_control_enabled else 'OFF'} | "
+                f"vram={vram_s} | avg_tps={res_snap.get('avg_tps') or 'n/a'} | "
                 f"pinned_skills={list(self.runtime.skills.pinned.keys())} | "
                 f"msgs={len(self.messages)} | tok={self.usage_totals['total_tokens']} | cost=${self.usage_totals['estimated_cost_usd']:.5f}"
             )
@@ -1135,6 +1520,113 @@ class AgentSession:
                 msg = "Final goal-achievement double-check turned **OFF**."
             else:
                 msg = "Usage: `/verify on` or `/verify off`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd in ("meta-cog", "metacog", "critic"):
+            if not rest:
+                msg = f"Meta-Cognition (Jev process-health sensing) is **{'ON' if self.meta_cog_enabled else 'OFF'}**. Toggle with `/meta-cog on` or `/meta-cog off`."
+            elif rest.lower() in ("on", "true", "1"):
+                self.meta_cog_enabled = True; self._save_state()
+                msg = "Meta-Cognition (`/meta-cog`) turned **ON** (Jev process-health sensing active)."
+            elif rest.lower() in ("off", "false", "0"):
+                self.meta_cog_enabled = False; self._save_state()
+                msg = "Meta-Cognition (`/meta-cog`) turned **OFF**."
+            else:
+                msg = "Usage: `/meta-cog on` or `/meta-cog off`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd in ("fact-check", "factcheck"):
+            toks = rest.split(None, 1)
+            arg = toks[0].lower() if toks else ""
+            if not arg:
+                msg = f"Fact-Check mode (0ms URL provenance guard + triangulation skill) is **{'ON' if self.fact_check_enabled else 'OFF'}**. Toggle with `/fact-check on` or `/fact-check off`."
+            elif arg in ("on", "true", "1"):
+                self.fact_check_enabled = True; self._sync_mode_skills(); self._refresh_system_message(); self._save_state()
+                msg = "Fact-Check mode (`/fact-check`) turned **ON** (URL provenance guard + `fact-check` skill pinned)."
+                self.emit("slash", msg)
+                if len(toks) > 1:
+                    return True, self.send(toks[1])
+                return True, {"status": "completed", "summary": msg}
+            elif arg in ("off", "false", "0"):
+                self.fact_check_enabled = False; self._sync_mode_skills(); self._refresh_system_message(); self._save_state()
+                msg = "Fact-Check mode (`/fact-check`) turned **OFF** (URL guard & `fact-check` skill disabled)."
+            else:
+                # Allow `/fact-check <claim or task>` as a shortcut that enables mode and runs!
+                self.fact_check_enabled = True; self._sync_mode_skills(); self._refresh_system_message(); self._save_state()
+                self.emit("slash", "Fact-Check mode turned **ON** for this task.")
+                return True, self.send(rest)
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "urgency":
+            if not rest:
+                msg = f"Urgency mode (critical-info-first + progressive compression gates) is **{'ON' if self.urgency_enabled else 'OFF'}**. Toggle with `/urgency on` or `/urgency off`."
+            elif rest.lower() in ("on", "true", "1"):
+                self.urgency_enabled = True; self._refresh_system_message(); self._save_state()
+                msg = "Urgency mode (`/urgency`) turned **ON** (critical-facts-first + 45%/20%/0% compression gates active)."
+            elif rest.lower() in ("off", "false", "0"):
+                self.urgency_enabled = False; self._refresh_system_message(); self._save_state()
+                msg = "Urgency mode (`/urgency`) turned **OFF** (no early compression gates; raw `/budget` clock only)."
+            else:
+                msg = "Usage: `/urgency on` or `/urgency off`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd == "budget":
+            tok = rest.strip().lower()
+            if not tok:
+                b_desc = "OFF" if not self.budget_enabled else (f"{self.budget_override_s}s override" if self.budget_override_s else f"auto (classic={self.classic_budget_s}s, swarm={self.swarm_budget_s}s)")
+                msg = f"Wall-clock time budget: **{b_desc}**. Use `/budget 30`, `/budget 120`, `/budget auto`, or `/budget off`."
+            elif tok in ("off", "none", "0"):
+                self.budget_enabled = False; self.budget_override_s = None; self._save_state()
+                msg = "Wall-clock time budget turned **OFF** (unlimited wall time)."
+            elif tok in ("auto", "default", "on"):
+                self.budget_enabled = True; self.budget_override_s = None; self._save_state()
+                msg = f"Wall-clock time budget set to **auto** (classic={self.classic_budget_s}s, swarm={self.swarm_budget_s}s)."
+            else:
+                try:
+                    sec = int(float(tok[:-1]) * 60) if tok.endswith("m") else int(tok.rstrip("s"))
+                    self.budget_enabled = True
+                    self.budget_override_s = max(5, min(3600, sec))
+                    self._save_state()
+                    msg = f"Wall-clock time budget set to **{self.budget_override_s}s**."
+                except ValueError:
+                    msg = "Usage: `/budget 30`, `/budget 120`, `/budget auto`, or `/budget off`."
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd in ("swarm-research", "swarm"):
+            toks = rest.split(None, 1)
+            arg = toks[0].lower() if toks else ""
+            if not arg:
+                msg = f"Swarm Research mode is **{self.swarm_mode.upper()}** (`on` = pinned playbook + parallel fan-out + 120s budget, `auto` = triggers when 2+ sub-agents run, `off` = single-agent only). Use `/swarm-research on|auto|off`."
+            elif arg in ("on", "off", "auto"):
+                self.swarm_mode = arg; self._sync_mode_skills(); self._refresh_system_message(); self._save_state()
+                msg = f"Swarm Research mode (`/swarm-research`) set to **{self.swarm_mode.upper()}**."
+                self.emit("slash", msg)
+                if len(toks) > 1 and arg != "off":
+                    return True, self.send(toks[1])
+                return True, {"status": "completed", "summary": msg}
+            else:
+                self.swarm_mode = "on"; self._sync_mode_skills(); self._refresh_system_message(); self._save_state()
+                self.emit("slash", "Swarm Research mode set to **ON** for this task.")
+                return True, self.send(rest)
+            self.emit("slash", msg)
+            return True, {"status": "completed", "summary": msg}
+
+        if cmd in ("turn-control", "turncontrol"):
+            if not rest:
+                msg = f"Turn Control (hard loop-breaker + mandatory `<what> in order to <why>` narration) is **{'ON' if self.turn_control_enabled else 'OFF'}**. Toggle with `/turn-control on` or `/turn-control off`."
+            elif rest.lower() in ("on", "true", "1"):
+                self.turn_control_enabled = True; self._refresh_system_message(); self._save_state()
+                msg = "Turn Control (`/turn-control`) turned **ON** (hard loop guard + `<what> in order to <why>` active)."
+            elif rest.lower() in ("off", "false", "0"):
+                self.turn_control_enabled = False; self._refresh_system_message(); self._save_state()
+                msg = "Turn Control (`/turn-control`) turned **OFF** (raw turn behavior; Stop & <90% VRAM safety stay active)."
+            else:
+                msg = "Usage: `/turn-control on` or `/turn-control off`."
             self.emit("slash", msg)
             return True, {"status": "completed", "summary": msg}
 
@@ -1253,14 +1745,65 @@ class AgentSession:
         self.emit("user", user_text)
         self._save_state()
 
-        schemas = ALL_TOOL_SCHEMAS if self.allow_subagents else BASE_TOOL_SCHEMAS
+        can_spawn_subs = self.allow_subagents and self.swarm_mode != "off"
+        schemas = ALL_TOOL_SCHEMAS if can_spawn_subs else BASE_TOOL_SCHEMAS
         loop_guard = _ToolLoopGuard()
+        known_urls: set[str] = _extract_urls(user_text)
+        for m in self.messages[-12:]:
+            known_urls.update(_extract_urls(str(m.get("content") or "")))
         verify_rejections = 0
         final_status = "max_steps_reached"
         final_summary = "Reached maximum step limit."
         tool_trace: list[dict[str, Any]] = []
+        recent_digest_lines: list[str] = []
         verified_py: list[str] = []
         pinned_count = len(self.runtime.skills.pinned)
+
+        # Resolve pure wall-clock budget: 120s for swarm jobs, 30s for classical tasks (or explicit override / off).
+        is_swarm_prompt = (
+            can_spawn_subs
+            and (
+                self.swarm_mode == "on"
+                or (
+                    self.swarm_mode == "auto"
+                    and bool(re.search(r"\b(swarm|sub[- ]?agents?|workers?|fan[- ]?out|invoke_subagent|cross[_ -]?think)\b", user_text, flags=re.I))
+                )
+            )
+        )
+        turn_budget_s: float | None = None
+        if self.budget_enabled:
+            if self.budget_override_s is not None:
+                turn_budget_s = float(self.budget_override_s)
+            else:
+                turn_budget_s = float(self.swarm_budget_s if is_swarm_prompt else self.classic_budget_s)
+        time_warn_stage = 0  # 0=normal, 1=gate1(<=45% remaining), 2=gate2(<=20% remaining)
+
+        def _remaining_s() -> float | None:
+            return None if turn_budget_s is None else (turn_budget_s - (time.perf_counter() - t_start))
+
+        def _force_budget_synthesis(reason: str) -> str:
+            """Deliver best verified answer immediately when time budget expires."""
+            self.emit("system", f"Time budget reached ({reason}); synthesizing best verified findings now.", {"status": "budget_reached"})
+            synth_msgs = list(self.messages) + [{
+                "role": "user",
+                "content": (
+                    f"SYSTEM CRITICAL DEADLINE ({reason}): Stop all tool calls immediately. "
+                    "In a concise, grounded response, synthesize the verified evidence gathered so far, "
+                    "explicitly flagging anything still unverified."
+                ),
+            }]
+            fast = call_ollama_fast_chat(synth_msgs, self.cfg, max_tokens=768, timeout=18, cancel_event=self._stop_event)
+            if fast is not None:
+                txt, u_fast, _ = fast
+                with self._state_lock:
+                    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        self.usage_totals[k] += u_fast.get(k, 0)
+                return txt or "Time budget reached before final synthesis."
+            try:
+                r_fin, _ = call_llm(synth_msgs, [], self.cfg, max_tokens=1024, timeout=25, temperature=0.1, cancel_event=self._stop_event)
+                return (((r_fin.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() or "Time budget reached."
+            except Exception as exc:
+                return f"Time budget reached ({reason}); synthesis skipped ({exc})."
 
         try:
             for step in range(1, self.max_steps + 1):
@@ -1274,7 +1817,47 @@ class AgentSession:
                     pinned_count = len(self.runtime.skills.pinned)
                     self._refresh_system_message(user_text)
 
-                eff_limit_chars = workmem_chars if workmem_chars is not None else (self.context_limit_tokens * 4)
+                # Independent /budget wall-clock ceiling + /urgency 3-gate compression controller
+                is_local = _LocalResourceGovernor.is_local_endpoint(self.cfg.get("url", ""))
+                step_max_tokens = 4096 if is_local else 16384
+                rem = _remaining_s()
+                if rem is not None and rem <= 0 and step > 1:
+                    raw_fin = _force_budget_synthesis(f"{int(turn_budget_s)}s budget elapsed")
+                    final_status = "budget_reached"
+                    final_summary = _ensure_reply_intent_header(raw_fin) if (self.allow_subagents and self.turn_control_enabled) else raw_fin
+                    self.emit("assistant", final_summary, {"status": "budget_reached"})
+                    break
+                if self.urgency_enabled:
+                    if rem is not None:
+                        frac = rem / max(turn_budget_s or 1.0, 1.0)
+                        if frac <= 0.20 and time_warn_stage < 2:
+                            time_warn_stage = 2
+                            step_max_tokens = min(step_max_tokens, 1024)
+                            self.messages.append({
+                                "role": "user",
+                                "content": f"URGENCY GATE 2 ({int(max(rem, 1))}s left): Stop spawning new searches or workers. Deliver the highest-priority verified facts NOW.",
+                            })
+                            self.emit("system", f"Urgency Gate 2 ({int(max(rem, 1))}s left) — converging on critical verified facts.")
+                        elif frac <= 0.45 and time_warn_stage < 1:
+                            time_warn_stage = 1
+                            step_max_tokens = min(step_max_tokens, 1536)
+                            self.messages.append({
+                                "role": "user",
+                                "content": f"URGENCY GATE 1 ({int(max(rem, 1))}s left): Keep reasoning tight, prioritize critical findings first, skip tangents.",
+                            })
+                        elif time_warn_stage == 2:
+                            step_max_tokens = min(step_max_tokens, 1024)
+                        elif time_warn_stage == 1:
+                            step_max_tokens = min(step_max_tokens, 1536)
+                    else:
+                        # /urgency ON with /budget OFF: still keep outputs crisp & critical-info-first
+                        step_max_tokens = min(step_max_tokens, 2048)
+
+                base_ctx_chars = workmem_chars if workmem_chars is not None else (self.context_limit_tokens * 4)
+                eff_limit_chars, step_max_tokens, gov_note = _RESOURCE_GOV.adjust_limits(self.cfg.get("url", ""), base_ctx_chars, step_max_tokens)
+                if gov_note and step % 2 == 1:
+                    self.emit("system", f"Resource governor: {gov_note}")
+
                 if _messages_char_len(self.messages) > eff_limit_chars:
                     before = len(self.messages)
                     self.messages = compact_messages(self.messages, self.runtime)
@@ -1285,8 +1868,20 @@ class AgentSession:
                 if step == self.max_steps - 1:
                     self.messages.append({"role": "user", "content": "SYSTEM: Final step remaining. Conclude and call `finish` now."})
 
+                # Cap HTTP timeout to remaining deadline (with sane floor so a valid in-flight response can return)
+                llm_timeout = 180
+                if rem is not None:
+                    llm_timeout = max(12, min(180, int(rem) + 8))
+
                 try:
-                    resp, llm_ms = call_llm(self.messages, schemas, self.cfg, cancel_event=self._stop_event)
+                    resp, llm_ms = call_llm(
+                        self.messages,
+                        schemas,
+                        self.cfg,
+                        max_tokens=step_max_tokens,
+                        timeout=llm_timeout,
+                        cancel_event=self._stop_event,
+                    )
                 except RunCancelledError:
                     raise
                 except Exception as exc:
@@ -1296,8 +1891,10 @@ class AgentSession:
 
                 self.usage_totals["llm_calls"] += 1
                 u = resp.get("usage") or {}
+                comp_tok = int(u.get("completion_tokens") or 0)
+                _RESOURCE_GOV.record_tps(comp_tok, llm_ms)
                 self.usage_totals["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-                self.usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                self.usage_totals["completion_tokens"] += comp_tok
                 self.usage_totals["total_tokens"] += int(u.get("total_tokens") or 0)
                 if u.get("estimated_cost") is not None:
                     self.usage_totals["estimated_cost_usd"] = round(
@@ -1349,35 +1946,99 @@ class AgentSession:
                             continue
                         self.emit("system", f"Double-check OK: {g_note}")
                     final_status = "completed"
-                    final_summary = _ensure_reply_intent_header(content or "Done.") if self.allow_subagents else (content or "Done.")
+                    final_summary = _ensure_reply_intent_header(content or "Done.") if (self.allow_subagents and self.turn_control_enabled) else (content or "Done.")
                     self.emit("assistant", final_summary, {"llm_ms": round(llm_ms, 1)})
                     break
 
-                # Always emit a live '<doing this> in order to <why>' progress line before every tool batch.
+                # Emit live progress narration (guaranteed '<doing this> in order to <why>' when /turn-control is ON).
                 rc = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
-                intent_line = _synthesize_intent_line(content, rc, tool_calls, step)
-                self.emit("progress", intent_line, {"step": step, "llm_ms": round(llm_ms, 1)})
+                if self.turn_control_enabled:
+                    intent_line = _synthesize_intent_line(content, rc, tool_calls, step)
+                    self.emit("progress", intent_line, {"step": step, "llm_ms": round(llm_ms, 1)})
+                elif content:
+                    self.emit("progress", content, {"step": step, "llm_ms": round(llm_ms, 1)})
 
                 finished = False
                 step_sigs: list[str] = []
                 step_names: list[str] = []
                 step_all_failed = True
+                ran_subagents_this_step = False
+
+                # Auto-upgrade from classical 30s budget to 120s swarm budget if coordinator invokes sub-agents.
+                if (
+                    self.budget_enabled
+                    and self.budget_override_s is None
+                    and turn_budget_s is not None
+                    and turn_budget_s < self.swarm_budget_s
+                    and any((tc.get("function") or {}).get("name") == "invoke_subagent" for tc in tool_calls)
+                ):
+                    turn_budget_s = float(self.swarm_budget_s)
+                    self.emit("system", f"Swarm sub-agents detected -> upgraded time budget to {self.swarm_budget_s}s.")
+
+                # Parallel VRAM-gated fan-out when the assistant emits 2+ read-only invoke_subagent calls in one turn!
+                parsed_calls: list[tuple[int, dict[str, Any], str, str, Any]] = []
+                parallel_sub_indices: list[int] = []
                 for tc_idx, tc in enumerate(tool_calls):
-                    if self._stop_event.is_set():
-                        # Close any unexecuted tool_calls cleanly so messages.json stays OpenAI-valid on next turn.
-                        for rem in tool_calls[tc_idx:]:
-                            rfn = rem.get("function") or {}
-                            self.messages.append({
-                                "role": "tool",
-                                "tool_call_id": str(rem.get("id") or f"call_{step}_{tc_idx}"),
-                                "name": str(rfn.get("name", "unknown")),
-                                "content": "STOPPED: Aborted by user.",
-                            })
-                        raise RunCancelledError("Stopped by user.")
                     fn_obj = tc.get("function") or {}
                     name = str(fn_obj.get("name", "")).strip()
                     call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
                     args = _parse_tool_args(fn_obj.get("arguments", "{}"))
+                    parsed_calls.append((tc_idx, tc, name, call_id, args))
+                    if (
+                        name == "invoke_subagent"
+                        and can_spawn_subs
+                        and isinstance(args, dict)
+                        and str(args.get("access", "read_only")).lower() != "edit"
+                    ):
+                        parallel_sub_indices.append(tc_idx)
+
+                parallel_results: dict[int, tuple[str, float]] = {}
+                if len(parallel_sub_indices) >= 2:
+                    ran_subagents_this_step = True
+                    max_w, vram_note, vram_crit = _RESOURCE_GOV.recommend_parallel_workers(self.cfg.get("url", ""), len(parallel_sub_indices))
+                    rem_now = _remaining_s()
+                    sub_b = max(12, min(int(rem_now * 0.65), 45)) if rem_now is not None else None
+                    self.emit(
+                        "team",
+                        f"Parallel fan-out: {len(parallel_sub_indices)} sub-agents via max_workers={max_w} ({vram_note}, worker_budget={sub_b or 'auto'}s).",
+                        {"parallel": max_w, "vram_critical": vram_crit},
+                    )
+                    if vram_crit:
+                        self.emit("error", f"VRAM safety ceiling (>=90%) hit — running workers sequentially (1 at a time) to prevent GPU crash.")
+
+                    def _run_one_sub(idx: int) -> tuple[int, str, float]:
+                        _, _, _, _, a = parsed_calls[idx]
+                        t0_sub = time.perf_counter()
+                        # Re-check VRAM right before each queued worker starts
+                        _, _, crit_now = _RESOURCE_GOV.recommend_parallel_workers(self.cfg.get("url", ""), 1)
+                        if crit_now:
+                            time.sleep(1.0)
+                        res_s = self.spawn_subagent(
+                            role=str(a.get("role", "Specialist")),
+                            task=str(a.get("task", "")),
+                            access=str(a.get("access", "read_only")),
+                            max_steps=int(a.get("max_steps", 8)),
+                            budget_s=sub_b,
+                        )
+                        return idx, res_s, (time.perf_counter() - t0_sub) * 1000.0
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+                        futs = [pool.submit(_run_one_sub, idx) for idx in parallel_sub_indices]
+                        for f in concurrent.futures.as_completed(futs):
+                            idx_done, out_s, ms_s = f.result()
+                            parallel_results[idx_done] = (out_s, ms_s)
+
+                for tc_idx, tc, name, call_id, args in parsed_calls:
+                    if self._stop_event.is_set():
+                        # Close any unexecuted tool_calls cleanly so messages.json stays OpenAI-valid on next turn.
+                        for _, rem, rname, rcid, _ in parsed_calls[tc_idx:]:
+                            self.messages.append({
+                                "role": "tool",
+                                "tool_call_id": rcid,
+                                "name": rname or "unknown",
+                                "content": "STOPPED: Aborted by user.",
+                            })
+                        raise RunCancelledError("Stopped by user.")
 
                     if name == "finish":
                         req_status = str(args.get("status", "completed") if isinstance(args, dict) else "completed").lower()
@@ -1411,7 +2072,7 @@ class AgentSession:
                                 self.emit("system", f"Double-check OK: {g_note}")
                         final_status = req_status if req_status in ("completed", "failed", "blocked") else "completed"
                         raw_sum = req_summary or content or "Completed."
-                        final_summary = _ensure_reply_intent_header(raw_sum) if self.allow_subagents else raw_sum
+                        final_summary = _ensure_reply_intent_header(raw_sum) if (self.allow_subagents and self.turn_control_enabled) else raw_sum
                         self.messages.append({"role": "tool", "tool_call_id": call_id, "name": "finish", "content": f"Accepted ({final_status})."})
                         if self._drain_inbox():
                             # Live user message arrived right before finish — keep going to address it.
@@ -1420,20 +2081,30 @@ class AgentSession:
                         finished = True
                         break
 
-                    if name == "invoke_subagent" and self.allow_subagents and isinstance(args, dict):
+                    if tc_idx in parallel_results:
+                        sig = loop_guard.make_sig(name, args)
+                        out_str, elapsed_ms = parallel_results[tc_idx]
+                        was_loop_blocked = False
+                    elif name == "invoke_subagent" and can_spawn_subs and isinstance(args, dict):
+                        ran_subagents_this_step = True
                         t0_s = time.perf_counter()
                         sig = loop_guard.make_sig(name, args)
+                        rem_now = _remaining_s()
+                        sub_b = max(12, min(int(rem_now * 0.70), 45)) if rem_now is not None else None
                         out_str = self.spawn_subagent(
                             role=str(args.get("role", "Specialist")),
                             task=str(args.get("task", "")),
                             access=str(args.get("access", "read_only")),
                             max_steps=int(args.get("max_steps", 12)),
+                            budget_s=sub_b,
                         )
                         elapsed_ms = (time.perf_counter() - t0_s) * 1000.0
                         was_loop_blocked = False
                     else:
                         sig = loop_guard.make_sig(name, args)
-                        blocked_msg = loop_guard.pre_check(name, sig)
+                        grounding_blk = check_tool_grounding(name, args, known_urls) if self.fact_check_enabled else None
+                        loop_blk = loop_guard.pre_check(name, sig) if self.turn_control_enabled else None
+                        blocked_msg = grounding_blk or loop_blk
                         was_loop_blocked = blocked_msg is not None
                         if blocked_msg is not None:
                             out_str = blocked_msg
@@ -1444,8 +2115,10 @@ class AgentSession:
                         else:
                             out_str, elapsed_ms = self.runtime.dispatch(name, args)
 
+                    known_urls.update(_extract_urls(out_str))
                     is_err = was_loop_blocked or is_tool_failure(out_str)
-                    loop_guard.record(name, sig, failed=is_err, blocked=was_loop_blocked)
+                    is_transient = is_err and ("timed out" in out_str.lower() or "timeout" in out_str.lower())
+                    loop_guard.record(name, sig, failed=is_err, blocked=was_loop_blocked, transient=is_transient)
                     step_sigs.append(sig)
                     step_names.append(name)
                     if not is_err:
@@ -1454,6 +2127,9 @@ class AgentSession:
                     if is_err:
                         self.usage_totals["failed_tool_calls"] += 1
                     tool_trace.append({"step": step, "tool": name, "elapsed_ms": round(elapsed_ms, 1), "error": is_err, "out_chars": len(out_str)})
+                    recent_digest_lines.append(
+                        f"s{step} {name}({'ERR' if is_err else 'OK'}): {out_str.replace(chr(10), ' ')[:220]}"
+                    )
                     self.emit(
                         "tool",
                         f"{name}({json.dumps(args, ensure_ascii=False, default=str)[:110]}) -> {len(out_str)}c in {elapsed_ms:.0f}ms" + (" [ERR]" if is_err else ""),
@@ -1466,7 +2142,7 @@ class AgentSession:
 
                 if finished:
                     break
-                if step_sigs:
+                if step_sigs and self.turn_control_enabled:
                     abort_reason = loop_guard.check_step_abort(step_sigs, step_all_failed, step_names)
                     if abort_reason:
                         final_status = "loop_stopped"
@@ -1475,6 +2151,40 @@ class AgentSession:
                             "Adjust your prompt or inspect tool outputs before continuing."
                         )
                         self.emit("error", final_summary, {"status": "loop_stopped", "step": step})
+                        self.messages.append({"role": "assistant", "content": final_summary})
+                        break
+
+                # Jev-style Meta-Cognition (/meta-cog): independent process-health sensing after fan-out or every 2 steps.
+                rem_c = _remaining_s()
+                if (
+                    self.meta_cog_enabled
+                    and self.allow_subagents
+                    and (ran_subagents_this_step or (step >= 2 and step % 2 == 0))
+                    and (rem_c is None or rem_c > 8.0)
+                ):
+                    snap = _RESOURCE_GOV.snapshot(self.cfg.get("url", ""))
+                    digest = "\n".join(recent_digest_lines[-8:])
+                    verdict, c_usage, c_ms = run_meta_critic(
+                        user_text, step, rem_c, snap.get("vram_pct"), digest, self.cfg, cancel_event=self._stop_event
+                    )
+                    with self._state_lock:
+                        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                            self.usage_totals[k] += c_usage.get(k, 0)
+                    h = verdict["health"]
+                    iss = verdict["issue"]
+                    st_msg = verdict["steer"]
+                    c_txt = f"[{h.upper()}] {iss or 'Progress looks healthy.'}" + (f" -> Steer: {st_msg}" if st_msg else "")
+                    self.emit("critic", c_txt, {"health": h, "step": step, "elapsed_ms": round(c_ms, 1)})
+                    if h == "warn" and st_msg:
+                        self.messages.append({"role": "user", "content": f"[META-COG STEERING]: {iss}. {st_msg}"})
+                    elif h == "abort":
+                        final_status = "meta_cog_aborted"
+                        raw_ab = (
+                            f"Meta-Cognition aborted turn at step {step}: {iss or 'Fatal grounding or logic failure detected.'}"
+                            + (f"\nRecommended fix: {st_msg}" if st_msg else "")
+                        )
+                        final_summary = _ensure_reply_intent_header(raw_ab) if self.turn_control_enabled else raw_ab
+                        self.emit("error", final_summary, {"status": "meta_cog_aborted", "step": step})
                         self.messages.append({"role": "assistant", "content": final_summary})
                         break
             else:

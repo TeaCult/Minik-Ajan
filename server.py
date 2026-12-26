@@ -320,6 +320,9 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--bd); }
 .msg.slash, .msg.system { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--acc); font-size:12.5px; }
 .msg.team { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--ok); font-size:12.5px; }
+.msg.critic { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #a855f7; font-size:12px; }
+.msg.critic.warn { border-left-color:var(--warn); }
+.msg.critic.abort { border-left-color:#ef4444; }
 .msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); font-weight:600; }
 .turn-tools { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:10px; padding:7px 11px; font-size:12px; }
 .turn-tools > summary { cursor:pointer; color:var(--mut); font-weight:600; user-select:none; }
@@ -415,18 +418,41 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         </div>
       </div>
       <div>
+        <span class="set-label">Wall-Clock Budget (auto: 30s / 120s swarm, or off)</span>
+        <div style="display:flex;gap:5px">
+          <input id="budgetInput" placeholder="auto" style="flex:1">
+          <button class="btn" id="btnSetBudget">Set</button>
+        </div>
+      </div>
+      <div>
+        <span class="set-label">Swarm Research Mode</span>
+        <select id="swarmSel">
+          <option value="auto">auto (parallel when 2+ workers)</option>
+          <option value="on">on (pin playbook + 120s budget)</option>
+          <option value="off">off (single-agent only)</option>
+        </select>
+      </div>
+      <div>
         <span class="set-label">New Chat Workspace (optional)</span>
         <input id="wsInput" placeholder="/path/to/repo">
+      </div>
+      <div class="set-row">
+        <button class="btn" id="btnMetaCogToggle">Meta-Cog: ON</button>
+        <button class="btn" id="btnFactCheckToggle">Fact-Check: ON</button>
+      </div>
+      <div class="set-row">
+        <button class="btn" id="btnUrgencyToggle">Urgency: ON</button>
+        <button class="btn" id="btnTurnCtrlToggle">Turn-Ctrl: ON</button>
       </div>
       <div class="set-row">
         <button class="btn" id="btnVerifyToggle">Verify: ON</button>
         <button class="btn" id="btnPackNow">Pack ZIP</button>
       </div>
-      <a class="btn primary" id="btnDlPayload" href="#" style="display:none;text-align:center;text-decoration:none">Download PAYLOAD.zip</a>
       <div class="set-row">
         <button class="btn" id="btnCompactNow">/compact</button>
         <button class="btn" id="btnToggleDrawer">Inspector & Memory</button>
       </div>
+      <a class="btn primary" id="btnDlPayload" href="#" style="display:none;text-align:center;text-decoration:none">Download PAYLOAD.zip</a>
     </div>
   </details>
 </aside>
@@ -550,6 +576,10 @@ function renderEvent(ev) {
   } else if (ev.type === 'progress') {
     feed.append(mk('div', 'msg progress', `🔵 ${ev.text || ''}`));
     if (curTurnTools) feed.append(curTurnTools);
+  } else if (ev.type === 'critic') {
+    const h = (ev.meta && ev.meta.health) || 'ok';
+    feed.append(mk('div', `msg critic ${h}`, `🟣 Meta-Cog: ${ev.text || ''}`));
+    if (curTurnTools) feed.append(curTurnTools);
   } else if (ev.type === 'user' && isSteering) {
     feed.append(mk('div', 'msg user steering', `[live] ${ev.text || ''}`));
   } else {
@@ -560,8 +590,8 @@ function renderEvent(ev) {
 
 function renderSlashBar(skills) {
   const bar = $('slashBar'); bar.replaceChildren();
-  const cmds = ['/stop', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/teamwork ', '/limit '];
-  (skills || []).forEach(s => cmds.push('/' + s));
+  const cmds = ['/stop', '/meta-cog ', '/fact-check ', '/urgency ', '/budget ', '/swarm-research ', '/turn-control ', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/teamwork ', '/limit '];
+  (skills || []).filter(s => s !== 'fact-check' && s !== 'swarm-research').forEach(s => cmds.push('/' + s));
   cmds.forEach(c => {
     const b = mk('button', 'chip', c.trim());
     b.onclick = () => {
@@ -578,7 +608,11 @@ function renderState(st) {
   const est = st.context_est_tokens || 0;
   const lim = st.context_limit_tokens || 25000;
   const pct = Math.min(100, Math.round((est / Math.max(lim, 1)) * 100));
-  $('slimStats').textContent = `${st.execution_mode.toUpperCase()} · ${st.agent_mode.toUpperCase()} · ${st.model} · ${(st.usage_totals?.total_tokens || 0).toLocaleString()} tok · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(5)}`;
+  const res = st.resource || {};
+  const vramBadge = (res.local && res.vram_pct != null) ? ` · VRAM ${res.vram_pct}%` : '';
+  const tpsBadge = res.avg_tps ? ` · ${res.avg_tps} t/s` : '';
+  const bBadge = st.budget_enabled === false ? ' · budget OFF' : (st.budget_override_s ? ` · ${st.budget_override_s}s` : ` · ${st.classic_budget_s || 30}s/${st.swarm_budget_s || 120}s`);
+  $('slimStats').textContent = `${st.execution_mode.toUpperCase()} · ${st.agent_mode.toUpperCase()} · ${st.model}${vramBadge}${tpsBadge}${bBadge} · ${(st.usage_totals?.total_tokens || 0).toLocaleString()} tok · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(5)}`;
   $('btnModeDocker').classList.toggle('active-pill', st.execution_mode === 'docker');
   $('btnModeFolder').classList.toggle('active-pill', st.execution_mode === 'folder');
   $('btnAgentEdit').classList.toggle('active-pill', st.agent_mode === 'edit');
@@ -586,8 +620,18 @@ function renderState(st) {
   $('permSel').value = st.permission_policy || 'auto';
   if (document.activeElement !== $('ctxLimitInput')) $('ctxLimitInput').value = lim;
   if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps || 25;
+  if (document.activeElement !== $('budgetInput')) $('budgetInput').value = st.budget_enabled === false ? 'off' : (st.budget_override_s || 'auto');
+  if (st.swarm_mode) $('swarmSel').value = st.swarm_mode;
   const dc = st.double_check !== false;
   $('btnVerifyToggle').textContent = dc ? 'Verify: ON' : 'Verify: OFF'; $('btnVerifyToggle').classList.toggle('active-pill', dc);
+  const mc = st.meta_cog_enabled !== false;
+  $('btnMetaCogToggle').textContent = mc ? 'Meta-Cog: ON' : 'Meta-Cog: OFF'; $('btnMetaCogToggle').classList.toggle('active-pill', mc);
+  const fc = st.fact_check_enabled !== false;
+  $('btnFactCheckToggle').textContent = fc ? 'Fact-Check: ON' : 'Fact-Check: OFF'; $('btnFactCheckToggle').classList.toggle('active-pill', fc);
+  const ur = st.urgency_enabled !== false;
+  $('btnUrgencyToggle').textContent = ur ? 'Urgency: ON' : 'Urgency: OFF'; $('btnUrgencyToggle').classList.toggle('active-pill', ur);
+  const tc = st.turn_control_enabled !== false;
+  $('btnTurnCtrlToggle').textContent = tc ? 'Turn-Ctrl: ON' : 'Turn-Ctrl: OFF'; $('btnTurnCtrlToggle').classList.toggle('active-pill', tc);
   const dl = $('btnDlPayload'); dl.style.display = st.has_payload ? 'block' : 'none'; dl.href = `/api/sessions/${st.id}/payload`;
   $('ctxFill').style.width = pct + '%';
   $('ctxInfo').textContent = `${est.toLocaleString()} / ${lim.toLocaleString()} tok (${pct}% before auto-compact)`;
@@ -740,6 +784,12 @@ $('permSel').onchange = () => activeId && sendText('/permissions ' + $('permSel'
 $('btnSetLimit').onclick = () => activeId && sendText('/limit ' + $('ctxLimitInput').value);
 $('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInput').value);
 $('btnVerifyToggle').onclick = () => currentState && sendText(currentState.double_check === false ? '/verify on' : '/verify off');
+$('btnMetaCogToggle').onclick = () => currentState && sendText(currentState.meta_cog_enabled === false ? '/meta-cog on' : '/meta-cog off');
+$('btnFactCheckToggle').onclick = () => currentState && sendText(currentState.fact_check_enabled === false ? '/fact-check on' : '/fact-check off');
+$('btnUrgencyToggle').onclick = () => currentState && sendText(currentState.urgency_enabled === false ? '/urgency on' : '/urgency off');
+$('btnTurnCtrlToggle').onclick = () => currentState && sendText(currentState.turn_control_enabled === false ? '/turn-control on' : '/turn-control off');
+$('swarmSel').onchange = () => activeId && sendText('/swarm-research ' + $('swarmSel').value);
+$('btnSetBudget').onclick = () => activeId && sendText('/budget ' + ($('budgetInput').value.trim() || 'auto'));
 $('btnPackNow').onclick = () => activeId && sendText('/pack');
 $('btnCompactNow').onclick = () => activeId && sendText('/compact');
 $('btnToggleDrawer').onclick = () => { $('drawer').classList.toggle('open'); syncMeta(); loadMemory(); };
