@@ -89,11 +89,13 @@ Minik-Ajan v3.1 separates **process-health sensing**, **criticality prioritizati
 
 ### 1. 6th-Sense Meta-Cognition (`/meta-cog on|off`)
 
-An independent watchdog inspects compact step and tool-trace digests every 2 turns and immediately after sub-agent fan-outs, evaluating trajectory health outside the active reasoning thread:
+**The 6th-Sense Pattern:** Autonomous agents operating over untrusted web pages, shell outputs, and multi-agent fan-outs can drift, hallucinate, or absorb malicious external effects (prompt injection, poisoned tool payloads, or unexpected environment manipulation) while their main reasoning loop appears normal. Rather than paying for heavy verification on every turn, **6th-Sense Meta-Cognition** acts as a fast proprioceptive anomaly check: whenever the trajectory smells wrong—internal failure or suspicious outside influence—it becomes the trigger layer to steer, abort, or escalate to heavier inspection (routing audits to a larger `CRITIC_MODEL`, or triggering deeper deterministic/DSL-style and LLM-based verification).
 
-- **Strict JSON verdict:** Returns `{"status": "ok" | "warn" | "abort", "reason": "...", "steer": "..."}` using native Ollama `/api/chat` (`think: false`, `format: "json"`) on local endpoints or any configured `CRITIC_MODEL` on cloud providers.
-- **Mid-flight correction:** On `warn`, injects a concise steering correction into the active session before the next tool call; on `abort`, halts fatal grounding collapse or unproductive loops cleanly.
-- **Low overhead:** Compact trace digests keep local checks near 1–3 seconds without crowding the worker's context window.
+**What `v3.1` executes today (`run_meta_critic` in `wrapper.py`):**
+
+- **Out-of-band watchdog:** Audits compact step and tool-trace digests every 2 turns and immediately after sub-agent fan-outs, isolated from the active worker's conversational thread.
+- **Strict JSON verdict (`health` / `issue` / `steer`):** Returns `{"health": "ok" | "warn" | "abort", "issue": "...", "steer": "..."}` via fast non-thinking local Ollama `/api/chat` (`think: false`, `format: "json"`, ~1–3s) or routes the audit to any stronger model set in `CRITIC_MODEL`.
+- **Mid-flight intervention & deterministic companions:** Injects a concise `steer` correction on `warn` and halts fatal grounding collapse or failure loops on `abort`, pairing with 0ms mechanical checks (`/fact-check` URL provenance, `_ToolLoopGuard`, and `REDACT_SECRETS`) and providing a clean extension seam for automated larger-model or DSL-rule escalation hooks on anomaly.
 
 ### 2. Urgency-Criticality First (`/urgency on|off`) & Wall-Clock Budget (`/budget <sec|auto|off>`)
 
