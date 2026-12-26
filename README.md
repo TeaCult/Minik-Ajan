@@ -26,6 +26,16 @@ In a single Docker-isolated chat session (`deepseek-ai/DeepSeek-V4.1-Flash`, tot
 
 ---
 
+## 🧠 What's New in v3.1 — 6th-Sense Meta-Cognition, Urgency-Criticality First & Swarm Control
+
+- **6th-Sense Meta-Cognition (`/meta-cog on|off`):** Independent process-health watchdog auditing compact step/tool trace digests every 2 turns and after sub-agent fan-outs, returning strict JSON (`ok | warn | abort` + `steer`) to nudge drifting agents mid-flight or halt fatal grounding/logic collapse (reuses local Ollama with `think: false` JSON or any `CRITIC_MODEL`).
+- **Urgency & Criticality-First (`/urgency on|off`) + Wall-Clock Budget (`/budget <sec|auto|off>`):** Separate switches for critical-info-first compression gates (`45%` / `20%` / `0%` remaining) and pure wall-clock ceilings (`30s` classic / `120s` swarm defaults), backed by socket-closing `http.client` cancellation so local Ollama frees GPU slots immediately on Stop or deadline expiry.
+- **6 Orthogonal Control Toggles (CLI & Web UI):** Toggle `/meta-cog`, `/fact-check` (0ms URL provenance guard + `SKILLS/fact-check`), `/urgency`, `/budget`, `/swarm-research [on|auto|off]` (`SKILLS/swarm-research` + `ThreadPoolExecutor` parallel fan-out), and `/turn-control` (hard Python failed-tool & cycle loop-breaker + mandatory `🔵 <what> in order to <why>` narration) independently without affecting cloud `DeepSeek-V4.1-Flash` workflows.
+- **Local GPU VRAM Governor (`<90%` Safety Ceiling):** On localhost/LAN endpoints (auto no-op on cloud APIs), reads AMD sysfs / `nvidia-smi`, Ollama `/api/ps`, and rolling `tok/s` to gate parallel sub-agent workers below 85–90% VRAM and tighten compaction/output limits automatically under load.
+- **Live Mid-Flight Steering, Foldable Tool Tray & 3-Way `~/.netrc` Search:** Lock-free **Stop** button (`/stop`), live `_inbox` steering that slips into active agents and nested sub-agents, one collapsible per-turn tool tray with **Output: Trimmed / Full** toggle (`<ui-show-trimmed>` warning badge), and globally throttled **Serper.dev ↔ Brave Search ↔ DuckDuckGo** round-robin rotation (+ locale-aware Google News RSS & stdlib XML RSS parsing) reading keys strictly from `~/.netrc`.
+
+---
+
 ## ✨ What's New in v3.0 / v3.0 Yenilikleri
 
 - **Docker-First Dual Execution Modes (`--mode docker` default & `--mode folder`):**
