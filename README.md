@@ -156,25 +156,40 @@ To eliminate single-provider rate limits and hangs during parallel research swar
 
 ## See It in Action
 
-### Live Autonomous Full-Stack Build in Docker (`DeepSeek-V4.1-Flash`, `~$0.058`)
+### Budget- & Urgency-Controlled, Meta-Cognitively Checked Outcome (`v3.1`, Local `lfm3:latest`, `$0.00`)
 
-In a single Docker-isolated session, Minik-Ajan researched EmulatorJS cores, built an HTTP Range ZIP extractor, configured a Python Socket.IO netplay backend, patched missing WASM assets after user feedback, added 1P Solo + 2P Netplay lobby modes, and exposed a live tunnel—narrating every step with `🔵` intent lines and collapsible tool cards.
-
-<p align="center">
-  <img src="screenshots/v3_01_prompt_and_setup.jpeg" alt="Docker Mode Prompt, Auto-Compact Limit & /grounded-coding Skill" width="96%" />
-</p>
+A live local GPU run (`lfm3:latest`, `36.4%` VRAM at `94.5 t/s`, `$0.000000` cost) with **`Meta-Cog: ON`**, **`Fact-Check: ON`**, **`Urgency: ON`**, **`Turn-Ctrl: ON`**, **`Verify: ON`**, and a **`60s` wall-clock `/budget`**. After the prior turn halted cleanly at `budget_reached`, the follow-up converged under `/urgency` compression in **`38.77s`** with `🔵` intent narration, a single foldable tool tray (`<ui-show-trimmed>`), `Double-check OK`, and a cross-checked bilingual briefing.
 
 <p align="center">
-  <img src="screenshots/v3_02_live_narration_and_sidebar.jpeg" alt="Live Narration, Sidebar Controls, Context Meter & Slash Bar" width="96%" />
+  <img src="screenshots/v31_budget_urgency_metacog_live.jpg" alt="Minik-Ajan v3.1 live Web Control Center showing a successful 60s budget- and urgency-controlled, meta-cognitively checked run on local lfm3:latest" width="92%" />
 </p>
 
-<p align="center">
-  <img src="screenshots/v3_03_sf2_live_side_by_side.jpeg" alt="Live Playable Street Fighter II Side-by-Side With Minik-Ajan" width="96%" />
-</p>
+### Compact v3.0 Showcase — Autonomous Street Fighter II Netplay Build (`DeepSeek-V4.1-Flash`, `~$0.058`)
 
-<p align="center">
-  <img src="screenshots/v3_04_netplay_lobby_and_match.jpeg" alt="Working 1P Solo / 2P Netplay Lobby & Running Match" width="96%" />
-</p>
+In one Docker-isolated session (`~$0.058`), Minik-Ajan researched EmulatorJS cores, built an HTTP Range ZIP extractor and Python Socket.IO netplay backend, fixed missing WASM assets, and delivered working 1P Solo + 2P Netplay modes:
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="screenshots/v3_01_prompt_and_setup.jpeg" alt="Docker Mode Prompt & Skill Pinning" width="100%" /><br/>
+      <sub>Docker mode prompt &amp; <code>/grounded-coding</code> skill</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="screenshots/v3_02_live_narration_and_sidebar.jpeg" alt="Live Narration & Sidebar Controls" width="100%" /><br/>
+      <sub>Live <code>🔵</code> narration, context meter &amp; slash bar</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="screenshots/v3_03_sf2_live_side_by_side.jpeg" alt="Live Playable Street Fighter II Side-by-Side" width="100%" /><br/>
+      <sub>Playable Street Fighter II side-by-side</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="screenshots/v3_04_netplay_lobby_and_match.jpeg" alt="1P Solo / 2P Netplay Lobby & Running Match" width="100%" /><br/>
+      <sub>1P Solo / 2P Netplay lobby &amp; live match</sub>
+    </td>
+  </tr>
+</table>
 
 ### Verified Local GPU Swarm Telemetry (`v3.1`, `lfm3:latest` on AMD RX 7600 XT 16 GB)
 
