@@ -2,15 +2,18 @@ import ast
 import difflib
 import fnmatch
 import hashlib
+import html as _html
 import json
 import netrc
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,74 @@ except ImportError:
 # ==========================================
 # ENV & ~/.netrc CREDENTIAL RESOLUTION (v3.0)
 # ==========================================
+_DDG_LOCK = threading.Lock()
+_DDG_NEXT_ALLOWED: float = 0.0
+_DDG_COOLDOWN_UNTIL: float = 0.0
+_DDG_MIN_INTERVAL_S: float = max(0.5, float(os.getenv("MINIK_DDG_MIN_INTERVAL_S", "2.0")))
+_DDG_COOLDOWN_S: float = max(10.0, float(os.getenv("MINIK_DDG_COOLDOWN_S", "60.0")))
+_TR_QUERY_RE = re.compile(r"[çğıöşüÇĞİÖŞÜ]|\b(türkiye|turkey|turkish|tcmb|bist|ankara|istanbul|izmir|erdoğan|ekonomi|enflasyon|deprem|son dakika)\b", flags=re.I)
+
+
+def _strip_html_tags(raw: str) -> str:
+    txt = _html.unescape(raw or "")
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _parse_rss_xml(xml_text: str, max_items: int = 20) -> str | None:
+    """Parse RSS 2.0 or Atom XML feeds cleanly without BeautifulSoup XML warnings or HTML tag noise."""
+    s = (xml_text or "").lstrip()
+    if not (s.startswith("<?xml") or s.startswith("<rss") or s.startswith("<feed")):
+        return None
+    try:
+        root = ET.fromstring(s)
+    except Exception:
+        return None
+    lines: list[str] = []
+    # RSS 2.0 <channel>/<item>
+    items = root.findall(".//item")
+    if items:
+        chan_title = _strip_html_tags(root.findtext("./channel/title") or "")
+        if chan_title:
+            lines.append(f"Feed: {chan_title}")
+        for it in items[:max_items]:
+            title = _strip_html_tags(it.findtext("title") or "")
+            pub = _strip_html_tags(it.findtext("pubDate") or "")
+            src = _strip_html_tags(it.findtext("source") or "")
+            desc = _strip_html_tags(it.findtext("description") or "")[:360]
+            link = (it.findtext("link") or "").strip()
+            block = [f"Title: {title}"]
+            if src:
+                block.append(f"Source: {src}")
+            if pub:
+                block.append(f"Published: {pub}")
+            if desc and desc.lower() != title.lower():
+                block.append(f"Summary: {desc}")
+            if link:
+                block.append(f"URL: {link}")
+            lines.append("\n".join(block) + "\n---")
+        return "\n".join(lines) if lines else None
+    # Atom <entry>
+    entries = root.findall(".//{http://www.w3.org/2005/Atom}entry") or root.findall(".//entry")
+    if entries:
+        for ent in entries[:max_items]:
+            title = _strip_html_tags(ent.findtext("{http://www.w3.org/2005/Atom}title") or ent.findtext("title") or "")
+            pub = _strip_html_tags(ent.findtext("{http://www.w3.org/2005/Atom}updated") or ent.findtext("updated") or "")
+            summ = _strip_html_tags(ent.findtext("{http://www.w3.org/2005/Atom}summary") or ent.findtext("summary") or "")[:360]
+            link_el = ent.find("{http://www.w3.org/2005/Atom}link") or ent.find("link")
+            link = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+            block = [f"Title: {title}"]
+            if pub:
+                block.append(f"Published: {pub}")
+            if summ:
+                block.append(f"Summary: {summ}")
+            if link:
+                block.append(f"URL: {link}")
+            lines.append("\n".join(block) + "\n---")
+        return "\n".join(lines) if lines else None
+    return None
+
+
 def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
     """Resolve an API key from ~/.netrc for any matching host. Never prints secrets."""
     netrc_path = Path.home() / ".netrc"
@@ -1127,29 +1198,52 @@ class ToolRuntime:
             return f"HTTP request failed: {exc}"
 
     def web_search(self, query: str, num_results: str | int = "5") -> str:
-        num = int(num_results)
-        results = []
+        global _DDG_NEXT_ALLOWED, _DDG_COOLDOWN_UNTIL
+        num = max(1, min(15, int(num_results)))
+        results: list[str] = []
         headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"}
-        try:
-            from bs4 import BeautifulSoup
 
-            r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=6)
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                links = soup.select("a.result-link")
-                snippets = soup.select("td.result-snippet")
-                for idx, a in enumerate(links[:num]):
-                    snip = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
-                    results.append(f"Title: {a.get_text(strip=True)}\nSnippet: {snip}\nURL: {a.get('href', '')}\n---")
-        except Exception:
-            pass
-        if len(results) < 3:
+        # 1) Globally rate-limited DuckDuckGo Lite with 60s circuit breaker on timeout/rate-limit
+        now = time.monotonic()
+        allow_ddg = False
+        with _DDG_LOCK:
+            if now >= _DDG_COOLDOWN_UNTIL:
+                wait_s = max(0.0, _DDG_NEXT_ALLOWED - now)
+                if wait_s <= 2.5:
+                    _DDG_NEXT_ALLOWED = max(now, _DDG_NEXT_ALLOWED) + _DDG_MIN_INTERVAL_S
+                    allow_ddg = True
+        if allow_ddg:
+            if wait_s > 0:
+                time.sleep(wait_s)
             try:
-                rss = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
-                r2 = requests.get(rss, headers=headers, timeout=5)
-                items = re.findall(r"<item>.*?<title>(.*?)</title>.*?<link>(.*?)</link>.*?<pubDate>(.*?)</pubDate>.*?</item>", r2.text, re.S)
-                for title, link, pub in items[: max(3, num - len(results))]:
-                    results.append(f"Title: {title}\nPublished: {pub}\nURL: {link}\n---")
+                from bs4 import BeautifulSoup
+
+                r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=3.0)
+                if r.status_code == 200 and "captcha" not in r.text.lower():
+                    soup = BeautifulSoup(r.text, "html.parser")
+                    links = soup.select("a.result-link")
+                    snippets = soup.select("td.result-snippet")
+                    for idx, a in enumerate(links[:num]):
+                        snip = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
+                        results.append(f"Title: {a.get_text(strip=True)}\nSnippet: {snip}\nURL: {a.get('href', '')}\n---")
+                else:
+                    with _DDG_LOCK:
+                        _DDG_COOLDOWN_UNTIL = time.monotonic() + _DDG_COOLDOWN_S
+            except Exception:
+                with _DDG_LOCK:
+                    _DDG_COOLDOWN_UNTIL = time.monotonic() + _DDG_COOLDOWN_S
+
+        # 2) Fast locale-aware Google News RSS (auto-uses TR:tr for Turkish/Turkey queries) with parsed snippets & source
+        if len(results) < num:
+            try:
+                is_tr = bool(_TR_QUERY_RE.search(query))
+                locale_qs = "hl=tr&gl=TR&ceid=TR:tr" if is_tr else "hl=en-US&gl=US&ceid=US:en"
+                rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&{locale_qs}"
+                r2 = requests.get(rss_url, headers=headers, timeout=4.5)
+                if r2.status_code == 200:
+                    parsed_rss = _parse_rss_xml(r2.text, max_items=max(3, num - len(results)))
+                    if parsed_rss:
+                        results.append(parsed_rss)
             except Exception:
                 pass
         return "\n".join(results[:num]) if results else "No results found"
@@ -1162,16 +1256,20 @@ class ToolRuntime:
         try:
             r = requests.get(url, timeout=6.0, headers=headers)
             r.raise_for_status()
-            html = r.text
+            body = r.text
+            # Parse RSS/Atom feeds cleanly into structured items before HTML fallback
+            rss_txt = _parse_rss_xml(body, max_items=25)
+            if rss_txt:
+                return rss_txt[:cap]
             try:
                 from bs4 import BeautifulSoup
 
-                soup = BeautifulSoup(html, "html.parser")
+                soup = BeautifulSoup(body, "html.parser")
                 for tag in soup(["script", "style"]):
                     tag.decompose()
                 return "\n".join(ln.strip() for ln in soup.get_text().splitlines() if ln.strip())[:cap]
             except ImportError:
-                cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.I | re.S)
+                cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", body, flags=re.I | re.S)
                 cleaned = re.sub(r"<[^>]+>", " ", cleaned)
                 return re.sub(r"\s+", " ", cleaned).strip()[:cap]
         except Exception as exc:

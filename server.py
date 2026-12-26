@@ -332,7 +332,8 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .msg.error { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #ef4444; font-size:12.5px; }
 details.tool { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:8px; padding:6px 10px; font-size:12px; }
 details.tool summary { cursor:pointer; color:var(--mut); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
-details.tool pre { margin:8px 0 0; padding:8px; background:var(--bg); border-radius:6px; overflow-x:auto; font-size:11.5px; white-space:pre-wrap; }
+details.tool pre { margin:8px 0 0; padding:8px; background:var(--bg); border-radius:6px; overflow-x:auto; font-size:11.5px; white-space:pre-wrap; max-height:460px; overflow-y:auto; }
+.trim-warn { display:inline-block; margin-top:5px; padding:2px 7px; border-radius:6px; border:1px solid var(--warn); color:var(--warn); font-size:11px; font-family:ui-monospace,monospace; }
 .perm-bar { margin:0 auto 8px; max-width:1200px; width:calc(100% - 48px); padding:10px 12px; border:1px solid var(--warn); background:var(--card); border-radius:10px; display:none; gap:8px; align-items:center; flex-wrap:wrap; }
 .perm-bar.show { display:flex; }
 .composer { border-top:1px solid var(--bd); background:var(--panel); padding:10px 20px 14px; }
@@ -446,12 +447,13 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
       </div>
       <div class="set-row">
         <button class="btn" id="btnVerifyToggle">Verify: ON</button>
-        <button class="btn" id="btnPackNow">Pack ZIP</button>
+        <button class="btn" id="btnFullOutToggle">Output: Trimmed</button>
       </div>
       <div class="set-row">
+        <button class="btn" id="btnPackNow">Pack ZIP</button>
         <button class="btn" id="btnCompactNow">/compact</button>
-        <button class="btn" id="btnToggleDrawer">Inspector & Memory</button>
       </div>
+      <button class="btn" id="btnToggleDrawer">Inspector & Memory</button>
       <a class="btn primary" id="btnDlPayload" href="#" style="display:none;text-align:center;text-decoration:none">Download PAYLOAD.zip</a>
     </div>
   </details>
@@ -498,6 +500,8 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 
 <script>
 let activeId = null, es = null, currentState = null, currentUser = null, curTurnTools = null;
+let showFullOutput = localStorage.getItem('minik_full_output') === '1';
+let feedEvents = [];
 const $ = id => document.getElementById(id);
 
 function mk(tag, cls, text) {
@@ -545,7 +549,21 @@ async function loadMemory() {
   $('memBox').value = d.memory || '';
 }
 
-function renderEvent(ev) {
+function syncFullOutBtn() {
+  const b = $('btnFullOutToggle');
+  if (!b) return;
+  b.textContent = showFullOutput ? 'Output: Full' : 'Output: Trimmed';
+  b.classList.toggle('active-pill', showFullOutput);
+}
+
+function rerenderFeed() {
+  curTurnTools = null;
+  $('feed').replaceChildren();
+  feedEvents.forEach(e => renderEvent(e, false));
+}
+
+function renderEvent(ev, record = true) {
+  if (record) feedEvents.push(ev);
   const feed = $('feed');
   const isSteering = Boolean(ev.meta && ev.meta.steering);
   if ((ev.type === 'user' && !isSteering) || ev.type === 'assistant' || ev.type === 'slash') {
@@ -562,8 +580,17 @@ function renderEvent(ev) {
       feed.append(grp);
     }
     const d = mk('details', 'tool');
-    d.append(mk('summary', '', `[${ev.ts}] ${ev.text}`));
-    if (ev.meta && ev.meta.preview) d.append(mk('pre', '', ev.meta.preview));
+    const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
+    const totalChars = Number(ev.meta?.total_chars || (ev.meta?.preview || '').length);
+    const sumLabel = (showFullOutput && ev.meta?.full_args)
+      ? `[${ev.ts}] ${ev.meta.tool || 'tool'}(${ev.meta.full_args}) -> ${totalChars}c in ${Math.round(Number(ev.meta.elapsed_ms) || 0)}ms${ev.meta.error ? ' [ERR]' : ''}`
+      : `[${ev.ts}] ${ev.text}` + ((!showFullOutput && isTrimmed) ? ' <ui-show-trimmed>' : '');
+    d.append(mk('summary', '', sumLabel));
+    const shownOut = showFullOutput ? (ev.meta?.full_output || ev.meta?.preview || '') : (ev.meta?.preview || '');
+    if (shownOut) d.append(mk('pre', '', shownOut));
+    if (!showFullOutput && isTrimmed) {
+      d.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing ${Math.min(600, totalChars)} of ${totalChars.toLocaleString()} chars — switch to "Output: Full" to see everything>`));
+    }
     curTurnTools._body.append(d);
     curTurnTools._count += 1;
     if (ev.meta && ev.meta.error) curTurnTools._err += 1;
@@ -571,6 +598,14 @@ function renderEvent(ev) {
     const errTxt = curTurnTools._err ? ` · ${curTurnTools._err} err` : '';
     curTurnTools._sum.textContent = `Tools used in this turn (${curTurnTools._count} call${curTurnTools._count === 1 ? '' : 's'}${errTxt} · ${(curTurnTools._ms / 1000).toFixed(2)}s)`;
     feed.append(curTurnTools);
+  } else if (ev.type === 'team') {
+    const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
+    const bodyTxt = (showFullOutput && ev.meta?.full_text) ? ev.meta.full_text : (ev.text || '');
+    const box = mk('div', 'msg team', bodyTxt);
+    if (!showFullOutput && isTrimmed) {
+      box.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing 320 of ${(ev.meta?.total_chars || bodyTxt.length).toLocaleString()} chars — switch to "Output: Full" to inspect full brief>`));
+    }
+    feed.append(box);
   } else if (ev.type === 'usage') {
     feed.append(mk('div', 'msg system', `Telemetry: ${ev.text}`));
   } else if (ev.type === 'progress') {
@@ -689,8 +724,9 @@ async function selectChat(id) {
   renderState(data.state);
   $('gitDiff').textContent = data.git_diff || '(none)';
   curTurnTools = null;
+  feedEvents = [];
   $('feed').replaceChildren();
-  (data.events || []).forEach(renderEvent);
+  (data.events || []).forEach(e => renderEvent(e, true));
   updatePerm(data.pending_permission);
   es = new EventSource(`/api/sessions/${id}/stream?offset=${(data.events || []).length}`);
   es.onmessage = e => {
@@ -784,6 +820,8 @@ $('permSel').onchange = () => activeId && sendText('/permissions ' + $('permSel'
 $('btnSetLimit').onclick = () => activeId && sendText('/limit ' + $('ctxLimitInput').value);
 $('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInput').value);
 $('btnVerifyToggle').onclick = () => currentState && sendText(currentState.double_check === false ? '/verify on' : '/verify off');
+$('btnFullOutToggle').onclick = () => { showFullOutput = !showFullOutput; localStorage.setItem('minik_full_output', showFullOutput ? '1' : '0'); syncFullOutBtn(); rerenderFeed(); };
+syncFullOutBtn();
 $('btnMetaCogToggle').onclick = () => currentState && sendText(currentState.meta_cog_enabled === false ? '/meta-cog on' : '/meta-cog off');
 $('btnFactCheckToggle').onclick = () => currentState && sendText(currentState.fact_check_enabled === false ? '/fact-check on' : '/fact-check off');
 $('btnUrgencyToggle').onclick = () => currentState && sendText(currentState.urgency_enabled === false ? '/urgency on' : '/urgency off');

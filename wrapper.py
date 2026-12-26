@@ -17,11 +17,14 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 import queue
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -310,6 +313,90 @@ class _LocalResourceGovernor:
 _RESOURCE_GOV = _LocalResourceGovernor()
 
 
+def _post_json_cancelable(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+    deadline_ts: float | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """HTTP(S) JSON POST using http.client so cancel/deadline immediately closes the TCP socket and cancels Ollama GPU work."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    body = json.dumps(payload).encode("utf-8")
+    req_headers = dict(headers)
+    req_headers.setdefault("Content-Type", "application/json")
+    req_headers["Content-Length"] = str(len(body))
+    req_headers["Connection"] = "close"
+
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn_kwargs: dict[str, Any] = {"timeout": max(2.0, float(timeout))}
+    if parsed.scheme == "https":
+        conn_kwargs["context"] = ssl.create_default_context()
+    conn = conn_cls(host, port, **conn_kwargs)
+
+    box: dict[str, Any] = {}
+    done = threading.Event()
+    aborted = threading.Event()
+
+    def _hangup() -> None:
+        aborted.set()
+        try:
+            sock = conn.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _do_req() -> None:
+        try:
+            conn.request("POST", path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if not aborted.is_set():
+                box["res"] = (resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw)
+        except Exception as exc:
+            if not aborted.is_set():
+                box["err"] = exc
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            done.set()
+
+    threading.Thread(target=_do_req, daemon=True).start()
+    while not done.wait(0.15):
+        if cancel_event is not None and cancel_event.is_set():
+            _hangup()
+            raise RunCancelledError("Stopped by user.")
+        if deadline_ts is not None and time.perf_counter() >= deadline_ts:
+            _hangup()
+            raise BudgetExceededError("Wall-clock budget exceeded during LLM call.")
+    if cancel_event is not None and cancel_event.is_set():
+        _hangup()
+        raise RunCancelledError("Stopped by user.")
+    if "err" in box:
+        raise box["err"]
+    if "res" not in box:
+        raise BudgetExceededError("HTTP request aborted.")
+    return box["res"]
+
+
 def call_ollama_fast_chat(
     messages: list[dict[str, Any]],
     cfg: dict[str, str],
@@ -319,7 +406,7 @@ def call_ollama_fast_chat(
     model_override: str = "",
     cancel_event: threading.Event | None = None,
 ) -> tuple[str, dict[str, int], float] | None:
-    """Fast local Ollama /api/chat helper with think=False (returns None if not local Ollama)."""
+    """Fast local Ollama /api/chat helper with think=False and socket-closing cancel (returns None if not local Ollama)."""
     base = _LocalResourceGovernor.ollama_base_url(cfg.get("url", ""))
     if not base:
         return None
@@ -336,16 +423,25 @@ def call_ollama_fast_chat(
         payload["format"] = "json"
     t0 = time.perf_counter()
     try:
-        r = _HTTP_SESSION.post(f"{base}/api/chat", json=payload, timeout=timeout)
+        status, _, raw_bytes = _post_json_cancelable(
+            f"{base}/api/chat",
+            {"Content-Type": "application/json"},
+            payload,
+            timeout=float(timeout),
+            cancel_event=cancel_event,
+            deadline_ts=t0 + float(timeout),
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if r.status_code != 200:
+        if status != 200:
             return None
-        data = r.json()
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         txt = ((data.get("message") or {}).get("content") or "").strip()
         p_tok = int(data.get("prompt_eval_count") or 0)
         c_tok = int(data.get("eval_count") or 0)
         _RESOURCE_GOV.record_tps(c_tok, elapsed_ms)
         return txt, {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}, elapsed_ms
+    except RunCancelledError:
+        raise
     except Exception:
         return None
 
@@ -612,8 +708,9 @@ def call_llm(
     temperature: float = 0.2,
     cancel_event: threading.Event | None = None,
     deadline_ts: float | None = None,
+    max_attempts: int | None = None,
 ) -> tuple[dict[str, Any], float]:
-    """Call OpenAI-compatible chat/completions with 7-retry 429/5xx backoff, fast cancel, and hard deadline; returns (json, elapsed_ms)."""
+    """Call OpenAI-compatible chat/completions with socket-closing cancel, hard deadline, and bounded retries; returns (json, elapsed_ms)."""
     api_key = cfg.get("api_key", "").strip()
     if not api_key:
         raise RuntimeError(
@@ -657,11 +754,13 @@ def call_llm(
 
     last_err = ""
     backoffs = (2.0, 4.0, 8.0, 15.0, 25.0, 35.0, 45.0)
-    for wait_s in backoffs:
+    if max_attempts is not None:
+        backoffs = backoffs[: max(1, int(max_attempts))]
+    for attempt_idx, wait_s in enumerate(backoffs):
         if cancel_event is not None and cancel_event.is_set():
             raise RunCancelledError("Stopped by user.")
         _check_deadline()
-        eff_timeout = timeout
+        eff_timeout = float(timeout)
         if deadline_ts is not None:
             rem_d = deadline_ts - time.perf_counter()
             if rem_d <= 0.5:
@@ -671,64 +770,36 @@ def call_llm(
         try:
             if cancel_event is None and deadline_ts is None:
                 resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=eff_timeout)
+                status_code = resp.status_code
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                raw_text = resp.text
             else:
-                box: dict[str, Any] = {}
-                done = threading.Event()
-                aborted = threading.Event()
-
-                def _do_post() -> None:
-                    try:
-                        r = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=eff_timeout, stream=True)
-                        if aborted.is_set():
-                            try:
-                                r.close()
-                            except Exception:
-                                pass
-                            return
-                        _ = r.content
-                        box["resp"] = r
-                    except Exception as e:
-                        box["err"] = e
-                    finally:
-                        done.set()
-
-                threading.Thread(target=_do_post, daemon=True).start()
-                while not done.wait(0.2):
-                    if cancel_event is not None and cancel_event.is_set():
-                        aborted.set()
-                        raise RunCancelledError("Stopped by user.")
-                    if deadline_ts is not None and time.perf_counter() >= deadline_ts:
-                        aborted.set()
-                        raise BudgetExceededError("Wall-clock budget exceeded during LLM call.")
-                if cancel_event is not None and cancel_event.is_set():
-                    aborted.set()
-                    if "resp" in box:
-                        try:
-                            box["resp"].close()
-                        except Exception:
-                            pass
-                    raise RunCancelledError("Stopped by user.")
-                if "err" in box:
-                    raise box["err"]
-                resp = box["resp"]
+                status_code, resp_headers, raw_bytes = _post_json_cancelable(
+                    cfg["url"], headers, payload, timeout=eff_timeout, cancel_event=cancel_event, deadline_ts=deadline_ts
+                )
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code == 200:
-                return resp.json(), elapsed_ms
-            if resp.status_code in (401, 403):
-                raise RuntimeError(f"Auth error HTTP {resp.status_code} from {cfg['provider']}: {resp.text[:240]}")
-            if resp.status_code in (429, 500, 502, 503, 504):
-                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
-                ra = resp.headers.get("Retry-After")
+            if status_code == 200:
+                return json.loads(raw_text), elapsed_ms
+            if status_code in (401, 403):
+                raise RuntimeError(f"Auth error HTTP {status_code} from {cfg['provider']}: {raw_text[:240]}")
+            if status_code in (429, 500, 502, 503, 504):
+                last_err = f"HTTP {status_code}: {raw_text[:240]}"
+                if attempt_idx + 1 >= len(backoffs):
+                    break
+                ra = resp_headers.get("retry-after", "")
                 sleep_s = min(float(ra), 60.0) if (ra and ra.replace(".", "", 1).isdigit()) else wait_s
                 _sleep_cancelable(sleep_s)
                 continue
-            raise RuntimeError(f"LLM API HTTP {resp.status_code}: {resp.text[:300]}")
+            raise RuntimeError(f"LLM API HTTP {status_code}: {raw_text[:300]}")
         except (RunCancelledError, BudgetExceededError):
             raise
-        except requests.RequestException as exc:
+        except (requests.RequestException, OSError, http.client.HTTPException) as exc:
             _check_deadline()
             last_err = f"{type(exc).__name__}: {exc}"
+            if attempt_idx + 1 >= len(backoffs):
+                break
             _sleep_cancelable(wait_s)
 
     raise RuntimeError(f"LLM call failed after {len(backoffs)} attempts: {last_err}")
@@ -1325,10 +1396,17 @@ class AgentSession:
             for mf in sub.runtime.modified_files:
                 if mf not in self.runtime.modified_files:
                     self.runtime.modified_files.append(mf)
+        full_team = f"Team member [{role}] finished ({res['status']}, cost=${sub.usage_totals['estimated_cost_usd']:.5f}): {res['summary']}"
         self.emit(
             "team",
-            f"Team member [{role}] finished ({res['status']}, cost=${sub.usage_totals['estimated_cost_usd']:.5f}): {res['summary'][:220]}",
-            {"role": role, "status": res["status"]},
+            full_team[:320],
+            {
+                "role": role,
+                "status": res["status"],
+                "full_text": full_team[:14_000],
+                "trimmed": len(full_team) > 320,
+                "total_chars": len(full_team),
+            },
         )
         return f"[{role} | status={res['status']}]\n{res['summary']}"
 
@@ -1852,7 +1930,17 @@ class AgentSession:
                 if txt:
                     return txt
             try:
-                r_fin, _ = call_llm(synth_msgs, [], self.cfg, max_tokens=2048, timeout=25, temperature=0.1, cancel_event=self._stop_event)
+                r_fin, _ = call_llm(
+                    synth_msgs,
+                    [],
+                    self.cfg,
+                    max_tokens=2048,
+                    timeout=18,
+                    temperature=0.1,
+                    cancel_event=self._stop_event,
+                    deadline_ts=time.perf_counter() + 18.0,
+                    max_attempts=1,
+                )
                 m_fin = (r_fin.get("choices") or [{}])[0].get("message") or {}
                 txt = (m_fin.get("content") or "").strip()
                 if txt:
@@ -2202,10 +2290,20 @@ class AgentSession:
                     recent_digest_lines.append(
                         f"s{step} {name}({'ERR' if is_err else 'OK'}): {out_str.replace(chr(10), ' ')[:220]}"
                     )
+                    raw_args_str = json.dumps(args, ensure_ascii=False, default=str)
                     self.emit(
                         "tool",
-                        f"{name}({json.dumps(args, ensure_ascii=False, default=str)[:110]}) -> {len(out_str)}c in {elapsed_ms:.0f}ms" + (" [ERR]" if is_err else ""),
-                        {"tool": name, "elapsed_ms": round(elapsed_ms, 1), "error": is_err, "preview": out_str[:600]},
+                        f"{name}({raw_args_str[:110]}) -> {len(out_str)}c in {elapsed_ms:.0f}ms" + (" [ERR]" if is_err else ""),
+                        {
+                            "tool": name,
+                            "elapsed_ms": round(elapsed_ms, 1),
+                            "error": is_err,
+                            "preview": out_str[:600],
+                            "full_output": out_str[:max_tool_chars],
+                            "full_args": raw_args_str[:2000],
+                            "trimmed": len(out_str) > 600 or len(raw_args_str) > 110,
+                            "total_chars": len(out_str),
+                        },
                     )
                     if len(out_str) > max_tool_chars:
                         out_str = out_str[:max_tool_chars] + f"\n... [TRUNCATED {len(out_str) - max_tool_chars} chars]"
