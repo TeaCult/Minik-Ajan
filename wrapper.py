@@ -225,18 +225,16 @@ def _synthesize_intent_line(
             reasons.append("advance the current step")
 
     action_str = "; ".join(dict.fromkeys(actions)) or f"Running step {step}"
-    reason_str = clean_c[:120] if clean_c else ""
-    if not reason_str and reasoning:
-        first_r = next((ln.strip() for ln in reasoning.splitlines() if ln.strip()), "")[:120]
-        if first_r:
-            reason_str = first_r
-    if not reason_str:
-        reason_str = "; ".join(dict.fromkeys(reasons)) or "complete the task"
-    if re.search(r"\b(in order to|için|amacıyla)\b", reason_str, flags=re.I):
-        return reason_str[:220]
+    default_reason = "; ".join(dict.fromkeys(reasons)) or "complete the task"
     if clean_c:
-        return f"{action_str} in order to {clean_c[:130].rstrip('.')}"
-    return f"{action_str} in order to {reason_str.rstrip('.')}."
+        if clean_c.lower().startswith("to ") and len(clean_c) > 4:
+            return f"{action_str} in order to {clean_c[3:130].rstrip('.')}."
+        return f"{action_str} in order to {default_reason} — {clean_c[:120].rstrip('.')}."
+    if reasoning:
+        first_r = next((ln.strip() for ln in reasoning.splitlines() if ln.strip()), "")[:180]
+        if first_r and re.search(r"\b(in order to|için|amacıyla)\b", first_r, flags=re.I):
+            return first_r
+    return f"{action_str} in order to {default_reason}."
 
 
 def _ensure_reply_intent_header(summary: str) -> str:
@@ -270,11 +268,11 @@ class _ToolLoopGuard:
 
     def pre_check(self, name: str, sig: str) -> str | None:
         """Return a hard block error before executing the tool if it is already looping."""
-        if self.failed_sigs[sig] >= 2:
+        if self.failed_sigs[sig] >= 1:
             self.total_loop_blocks += 1
             return (
                 f"ERROR: LOOP_BLOCKED — identical failing '{name}' call already failed "
-                f"{self.failed_sigs[sig]} times with no workspace change. Stop retrying it and change approach."
+                f"{self.failed_sigs[sig]} time(s) with no workspace change. Stop retrying it and change approach."
             )
         window = self.recent_sigs[-18:]
         if window.count(sig) >= 2:
@@ -301,14 +299,9 @@ class _ToolLoopGuard:
         self.step_batches.append((batch, step_all_failed))
         names_preview = ", ".join(step_names[:4]) + ("..." if len(step_names) > 4 else "")
 
-        # Period-k batch repeat: 2 identical failing batches in a row, or 3 identical batches in last 6 steps.
-        if (
-            step_all_failed
-            and len(self.step_batches) >= 2
-            and self.step_batches[-1][0] == self.step_batches[-2][0]
-            and self.step_batches[-2][1]
-        ):
-            return f"Repeating failed tool cycle detected ({names_preview} failed identically 2 steps in a row)."
+        # Period-k batch repeat: 2 consecutive identical batches (unchanged workspace epoch) or 3 in last 6 steps.
+        if batch and len(self.step_batches) >= 2 and self.step_batches[-1][0] == self.step_batches[-2][0]:
+            return f"Repeating identical tool batch detected ({names_preview} repeated 2 steps in a row with no workspace change)."
 
         recent_batches = [b for b, _ in self.step_batches[-6:]]
         if batch and recent_batches.count(batch) >= 3:
