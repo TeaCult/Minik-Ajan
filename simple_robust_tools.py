@@ -98,9 +98,23 @@ def _parse_rss_xml(xml_text: str, max_items: int = 20) -> str | None:
 
 _SEARCH_ROT_LOCK = threading.Lock()
 _SEARCH_ROT_IDX: int = 0
+_SEARCH_GLOBAL_NEXT: float = 0.0
+_SEARCH_GLOBAL_INTERVAL_S: float = max(0.1, float(os.getenv("MINIK_SEARCH_GLOBAL_INTERVAL_S", "0.5")))
 _PROVIDER_COOLDOWN: dict[str, float] = {}
 _PROVIDER_NEXT_ALLOWED: dict[str, float] = {}
 _SEARCH_NEWS_RE = re.compile(r"\b(news|today|latest|202\d|december|aralık|son dakika|bugün|gündem|headlines)\b", flags=re.I)
+
+
+def _global_search_throttle() -> None:
+    """Global cross-provider rate limiter across all parallel threads/workers."""
+    global _SEARCH_GLOBAL_NEXT
+    wait_s = 0.0
+    with _SEARCH_ROT_LOCK:
+        now = time.monotonic()
+        wait_s = max(0.0, _SEARCH_GLOBAL_NEXT - now)
+        _SEARCH_GLOBAL_NEXT = max(now, _SEARCH_GLOBAL_NEXT) + _SEARCH_GLOBAL_INTERVAL_S
+    if wait_s > 0:
+        time.sleep(min(wait_s, 3.0))
 
 
 def _provider_ready(name: str, min_interval_s: float) -> float | None:
@@ -223,18 +237,20 @@ def _get_api_key_env_or_netrc(env_name: str, netrc_fn) -> str:
 
 
 def _next_search_order(has_serper: bool, has_brave: bool) -> list[str]:
+    """Rotate across all active search providers (Serper, Brave, DuckDuckGo) with Google News RSS as clean safety net."""
     global _SEARCH_ROT_IDX
-    paid: list[str] = []
+    pool: list[str] = []
     if has_serper:
-        paid.append("serper")
+        pool.append("serper")
     if has_brave:
-        paid.append("brave")
-    if len(paid) > 1:
+        pool.append("brave")
+    pool.append("ddg")
+    if len(pool) > 1:
         with _SEARCH_ROT_LOCK:
-            idx = _SEARCH_ROT_IDX % len(paid)
+            idx = _SEARCH_ROT_IDX % len(pool)
             _SEARCH_ROT_IDX += 1
-        paid = paid[idx:] + paid[:idx]
-    return paid + ["gnews", "ddg"]
+        pool = pool[idx:] + pool[:idx]
+    return pool + ["gnews"]
 
 
 def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
@@ -1387,6 +1403,7 @@ class ToolRuntime:
         is_tr = bool(_TR_QUERY_RE.search(query))
         serper_key = _get_api_key_env_or_netrc("SERPER_API_KEY", get_serper_api_key_from_netrc)
         brave_key = _get_api_key_env_or_netrc("BRAVE_API_KEY", get_brave_api_key_from_netrc)
+        _global_search_throttle()
         order = _next_search_order(bool(serper_key), bool(brave_key))
 
         results: list[str] = []
