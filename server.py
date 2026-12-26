@@ -202,7 +202,13 @@ def _list_sessions(username: str) -> list[dict[str, Any]]:
         sp = d / "session_state.json"
         if sp.exists():
             try:
-                items.append(json.loads(sp.read_text(encoding="utf-8")))
+                st = json.loads(sp.read_text(encoding="utf-8"))
+                ck = _cache_key(username, d.name)
+                with _CACHE_LOCK:
+                    live = _SESSIONS.get(ck)
+                if st.get("status") == "running" and (live is None or live.status != "running"):
+                    st["status"] = "idle"
+                items.append(st)
             except Exception:
                 pass
     items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
@@ -279,6 +285,7 @@ body { margin:0; height:100dvh; display:grid; grid-template-columns:265px 1fr au
 .auth-card input, .sb-settings input, .sb-settings select { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:7px; background:var(--bg); color:var(--tx); font:inherit; font-size:12.5px; }
 .btn { padding:6px 10px; border:1px solid var(--bd); border-radius:7px; background:var(--card); color:var(--tx); cursor:pointer; font:inherit; font-size:12px; }
 .btn.primary { background:var(--acc); color:#fff; border-color:transparent; font-weight:600; }
+.btn.danger { background:#dc2626; color:#fff; border-color:transparent; font-weight:600; }
 .btn.active-pill { border-color:var(--acc); color:var(--acc); font-weight:600; }
 .btn:hover { filter:brightness(1.08); }
 aside.left { background:var(--panel); border-right:1px solid var(--bd); display:flex; flex-direction:column; min-height:0; }
@@ -428,7 +435,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 
   <div class="feed" id="feed"></div>
 
-  <div class="working-bar" id="workBar"><span class="dot"></span><span id="workText">Minik-Ajan is working...</span></div>
+  <div class="working-bar" id="workBar"><span class="dot"></span><span id="workText" style="flex:1">Minik-Ajan is working...</span><button class="btn danger" id="btnStopBar" style="padding:3px 10px;font-size:11.5px">Stop</button></div>
   <div class="perm-bar" id="permBar">
     <strong style="color:var(--warn)">Permission needed:</strong>
     <span id="permDetails" style="flex:1;font-family:monospace;font-size:12px"></span>
@@ -441,7 +448,8 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
     <div class="composer-inner">
       <div class="slash-bar" id="slashBar"></div>
       <div class="input-row">
-        <textarea id="prompt" rows="1" placeholder="Message Minik-Ajan or type /plan, /edit, /compact, /new, /learn, /remember, /permissions, /teamwork, /<skill>..."></textarea>
+        <textarea id="prompt" rows="1" placeholder="Message Minik-Ajan or type /stop, /plan, /edit, /compact, /new, /learn, /remember, /permissions, /teamwork, /<skill>..."></textarea>
+        <button class="btn danger" id="btnStop" style="display:none;height:46px;padding:0 16px">Stop</button>
         <button class="btn primary" id="btnSend" style="height:46px;padding:0 18px">Send</button>
       </div>
     </div>
@@ -526,7 +534,7 @@ function renderEvent(ev) {
 
 function renderSlashBar(skills) {
   const bar = $('slashBar'); bar.replaceChildren();
-  const cmds = ['/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/teamwork ', '/limit '];
+  const cmds = ['/stop', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/teamwork ', '/limit '];
   (skills || []).forEach(s => cmds.push('/' + s));
   cmds.forEach(c => {
     const b = mk('button', 'chip', c.trim());
@@ -563,8 +571,18 @@ function renderState(st) {
   if (!(st.pinned_skills || []).length) sl.textContent = '(none pinned)';
   $('modFiles').textContent = `${st.workspace_dir || ''}\n` + ((st.modified_files || []).join('\n') || '(no modified files)');
   const wb = $('workBar');
-  if (st.status === 'running') { wb.classList.add('show'); $('workText').textContent = `Minik-Ajan is working (${st.usage_totals?.tool_calls || 0} tool calls · ${st.usage_totals?.llm_calls || 0} LLM turns · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(4)})...`; }
-  else { wb.classList.remove('show'); }
+  const sb = $('btnStop');
+  const sbar = $('btnStopBar');
+  if (st.status === 'running') {
+    wb.classList.add('show');
+    sb.style.display = 'inline-block';
+    $('workText').textContent = `Minik-Ajan is working (${st.usage_totals?.tool_calls || 0} tool calls · ${st.usage_totals?.llm_calls || 0} LLM turns · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(4)})...`;
+  } else {
+    wb.classList.remove('show');
+    sb.style.display = 'none';
+    sb.disabled = false; sb.textContent = 'Stop';
+    sbar.disabled = false; sbar.textContent = 'Stop';
+  }
 }
 
 async function refreshList() {
@@ -632,12 +650,28 @@ function updatePerm(p) {
   }
 }
 
+async function stopRun() {
+  if (!activeId) return;
+  $('btnStop').disabled = true; $('btnStop').textContent = 'Stopping...';
+  $('btnStopBar').disabled = true; $('btnStopBar').textContent = 'Stopping...';
+  try {
+    await api(`/api/sessions/${activeId}/stop`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  } finally {
+    setTimeout(syncMeta, 250);
+    setTimeout(refreshList, 500);
+  }
+}
+
 async function sendText(txt) {
   const fromBox = (txt === undefined);
   const text = (fromBox ? $('prompt').value : txt).trim();
   if (!text) return;
   if (!activeId) await createChat();
   if (fromBox) { $('prompt').value = ''; autoGrowPrompt(); }
+  if (['/stop', '/cancel', '/abort'].includes(text.toLowerCase())) {
+    await stopRun();
+    return;
+  }
   await api(`/api/sessions/${activeId}/send`, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})
   });
@@ -666,6 +700,8 @@ $('authPass').addEventListener('keydown', e => { if (e.key === 'Enter') doAuth('
 $('btnLogout').onclick = async () => { await fetch('/api/auth/logout', {method:'POST'}); showAuth(); };
 $('btnNew').onclick = createChat;
 $('btnSend').onclick = () => sendText();
+$('btnStop').onclick = stopRun;
+$('btnStopBar').onclick = stopRun;
 function autoGrowPrompt() { const el = $('prompt'); el.style.height = 'auto'; el.style.height = Math.min(Math.max(el.scrollHeight, 54), 280) + 'px'; }
 $('prompt').addEventListener('input', autoGrowPrompt);
 $('prompt').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendText(); } });
@@ -866,7 +902,7 @@ class MinikHandler(BaseHTTPRequestHandler):
         if path == "/api/sessions":
             return self._send_json(_create_session(user, body), 201)
 
-        m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})/(send|permission)$", path)
+        m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})/(send|permission|stop)$", path)
         if m:
             sid, action = m.group(1), m.group(2)
             sdir = _valid_user_sid(user, sid)
@@ -880,12 +916,29 @@ class MinikHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json({"ok": True})
 
+            if action == "stop":
+                sess = _get_session(user, sid)
+                if not sess:
+                    return self._send_json({"error": "session load failed"}, 500)
+                was_running = sess.request_stop()
+                if not was_running:
+                    sess.status = "idle"
+                    sess._save_state()
+                return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
+
             text = str(body.get("text") or "").strip()
             if not text:
                 return self._send_json({"error": "empty text"}, 400)
             sess = _get_session(user, sid)
             if not sess:
                 return self._send_json({"error": "session load failed"}, 500)
+
+            # Intercept /stop out-of-band so it never deadlocks behind _SESSION_LOCKS!
+            if text.lower() in ("/stop", "/cancel", "/abort"):
+                was_running = sess.request_stop()
+                if not was_running:
+                    sess.emit("slash", "No active run to stop.")
+                return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
 
             def _worker() -> None:
                 lock = _SESSION_LOCKS.setdefault(_cache_key(user, sid), threading.Lock())

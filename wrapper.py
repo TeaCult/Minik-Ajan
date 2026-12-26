@@ -21,9 +21,11 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +138,109 @@ Temel ilkeler:
 # ==========================================
 # LLM CLIENT (DEEPSEEK, DEEPINFRA, OPENROUTER)
 # ==========================================
+class RunCancelledError(Exception):
+    """Raised when the user requests immediate stop of an active agent turn."""
+
+
+_NONZERO_RC_RE = re.compile(r"Return Code:\s*(?!0(?:\s|$))-?\d+")
+_MUTATING_TOOLS = {"write", "edit", "run_shell_command", "run_shell_script"}
+_WORKSPACE_SENSITIVE_TOOLS = {
+    "run_shell_command",
+    "run_shell_script",
+    "run_python_script",
+    "read_range",
+    "grep_search",
+    "file_outline",
+    "find_files",
+    "git_diff",
+}
+
+
+def is_tool_failure(out_str: str) -> bool:
+    """Hard Python classifier for explicit errors, soft web/exec failures, and non-zero return codes."""
+    s = (out_str or "").strip()
+    if not s:
+        return True
+    if s.startswith(("ERROR:", "BLOCKED", "PERMISSION_DENIED", "Execution failed:", "HTTP request failed:", "Fetch failed for ")):
+        return True
+    if s == "No results found" or s.startswith("No results found\n"):
+        return True
+    if _NONZERO_RC_RE.search(s):
+        return True
+    return False
+
+
+class _ToolLoopGuard:
+    """Deterministic Python circuit breaker for repeated failed tools and multi-tool cycles."""
+
+    def __init__(self) -> None:
+        self.workspace_epoch: int = 0
+        self.recent_sigs: list[str] = []
+        self.failed_sigs: Counter[str] = Counter()
+        self.step_batches: list[tuple[tuple[str, ...], bool]] = []
+        self.consecutive_failed_calls: int = 0
+        self.total_loop_blocks: int = 0
+
+    def make_sig(self, name: str, args: Any) -> str:
+        epoch = self.workspace_epoch if name in _WORKSPACE_SENSITIVE_TOOLS else 0
+        raw = f"{name}|e{epoch}|{json.dumps(args, sort_keys=True, default=str)}"
+        return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+    def pre_check(self, name: str, sig: str) -> str | None:
+        """Return a hard block error before executing the tool if it is already looping."""
+        if self.failed_sigs[sig] >= 2:
+            self.total_loop_blocks += 1
+            return (
+                f"ERROR: LOOP_BLOCKED — identical failing '{name}' call already failed "
+                f"{self.failed_sigs[sig]} times with no workspace change. Stop retrying it and change approach."
+            )
+        window = self.recent_sigs[-18:]
+        if window.count(sig) >= 2:
+            self.total_loop_blocks += 1
+            return (
+                f"ERROR: LOOP_BLOCKED — identical '{name}' call repeated {window.count(sig) + 1} times "
+                f"in the last {len(window)} calls. Change approach or finish."
+            )
+        return None
+
+    def record(self, name: str, sig: str, failed: bool, blocked: bool = False) -> None:
+        self.recent_sigs.append(sig)
+        if failed or blocked:
+            self.failed_sigs[sig] += 1
+            self.consecutive_failed_calls += 1
+        else:
+            self.consecutive_failed_calls = 0
+            if name in _MUTATING_TOOLS:
+                self.workspace_epoch += 1
+
+    def check_step_abort(self, step_sigs: list[str], step_all_failed: bool, step_names: list[str]) -> str | None:
+        """Return a hard-abort reason if the agent is trapped in a multi-tool cycle or failure streak."""
+        batch = tuple(step_sigs)
+        self.step_batches.append((batch, step_all_failed))
+        names_preview = ", ".join(step_names[:4]) + ("..." if len(step_names) > 4 else "")
+
+        # Period-k batch repeat: 2 identical failing batches in a row, or 3 identical batches in last 6 steps.
+        if (
+            step_all_failed
+            and len(self.step_batches) >= 2
+            and self.step_batches[-1][0] == self.step_batches[-2][0]
+            and self.step_batches[-2][1]
+        ):
+            return f"Repeating failed tool cycle detected ({names_preview} failed identically 2 steps in a row)."
+
+        recent_batches = [b for b, _ in self.step_batches[-6:]]
+        if batch and recent_batches.count(batch) >= 3:
+            return f"Repeating multi-tool cycle detected ({names_preview} repeated 3 times in 6 steps)."
+
+        if self.total_loop_blocks >= 4:
+            return f"Agent ignored {self.total_loop_blocks} LOOP_BLOCKED guards ({names_preview})."
+
+        if self.consecutive_failed_calls >= 6:
+            return f"{self.consecutive_failed_calls} consecutive failed/empty tool calls with zero progress ({names_preview})."
+
+        return None
+
+
 def call_llm(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
@@ -143,8 +248,9 @@ def call_llm(
     max_tokens: int = 16384,
     timeout: int = 180,
     temperature: float = 0.2,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], float]:
-    """Call OpenAI-compatible chat/completions with 7-retry 429/5xx backoff; returns (json, elapsed_ms)."""
+    """Call OpenAI-compatible chat/completions with 7-retry 429/5xx backoff and fast cancel; returns (json, elapsed_ms)."""
     api_key = cfg.get("api_key", "").strip()
     if not api_key:
         raise RuntimeError(
@@ -167,12 +273,60 @@ def call_llm(
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
 
+    def _sleep_cancelable(sec: float) -> None:
+        if cancel_event is not None:
+            if cancel_event.wait(sec):
+                raise RunCancelledError("Stopped by user.")
+        else:
+            time.sleep(sec)
+
     last_err = ""
     backoffs = (2.0, 4.0, 8.0, 15.0, 25.0, 35.0, 45.0)
     for wait_s in backoffs:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelledError("Stopped by user.")
         t0 = time.perf_counter()
         try:
-            resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+            if cancel_event is None:
+                resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+            else:
+                box: dict[str, Any] = {}
+                done = threading.Event()
+                aborted = threading.Event()
+
+                def _do_post() -> None:
+                    try:
+                        r = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout, stream=True)
+                        if aborted.is_set():
+                            try:
+                                r.close()
+                            except Exception:
+                                pass
+                            return
+                        _ = r.content
+                        box["resp"] = r
+                    except Exception as e:
+                        box["err"] = e
+                    finally:
+                        done.set()
+
+                threading.Thread(target=_do_post, daemon=True).start()
+                while not done.wait(0.2):
+                    if cancel_event.is_set():
+                        aborted.set()
+                        raise RunCancelledError("Stopped by user.")
+                if cancel_event.is_set():
+                    aborted.set()
+                    if "resp" in box:
+                        try:
+                            box["resp"].close()
+                        except Exception:
+                            pass
+                    raise RunCancelledError("Stopped by user.")
+                if "err" in box:
+                    raise box["err"]
+                resp = box["resp"]
+
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if resp.status_code == 200:
                 return resp.json(), elapsed_ms
@@ -182,12 +336,14 @@ def call_llm(
                 last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
                 ra = resp.headers.get("Retry-After")
                 sleep_s = min(float(ra), 60.0) if (ra and ra.replace(".", "", 1).isdigit()) else wait_s
-                time.sleep(sleep_s)
+                _sleep_cancelable(sleep_s)
                 continue
             raise RuntimeError(f"LLM API HTTP {resp.status_code}: {resp.text[:300]}")
+        except RunCancelledError:
+            raise
         except requests.RequestException as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(wait_s)
+            _sleep_cancelable(wait_s)
 
     raise RuntimeError(f"LLM call failed after {len(backoffs)} attempts: {last_err}")
 
@@ -410,8 +566,28 @@ class AgentSession:
             "failed_tool_calls": 0, "compactions": 0, "redactions_count": 0,
         }
         self.status: str = "idle"
+        self._stop_event = threading.Event()
+        self._active_sub: AgentSession | None = None
         self._load_if_exists()
         self._save_state()
+
+    def request_stop(self) -> bool:
+        """Signal the active turn (and any nested sub-agent or pending permission prompt) to stop immediately."""
+        was_running = self.status == "running" or self._active_sub is not None
+        self._stop_event.set()
+        sub = self._active_sub
+        if sub is not None:
+            sub.request_stop()
+        # Unblock any pending UI permission prompt cleanly if waiting
+        try:
+            pdir = getattr(self.runtime, "permission_dir", None)
+            if pdir and (Path(pdir) / "PERMISSION_REQUEST.json").exists():
+                (Path(pdir) / "PERMISSION_RESPONSE.json").write_text(
+                    json.dumps({"allow": False, "sudo_password": ""}), encoding="utf-8"
+                )
+        except Exception:
+            pass
+        return was_running
 
     def _state_path(self) -> Path | None:
         return (self.session_dir / "session_state.json") if self.session_dir else None
@@ -603,7 +779,13 @@ class AgentSession:
         # Share parent's permission_dir so interactive approve/deny prompts route to the active user UI/CLI!
         sub.runtime.permission_dir = self.runtime.permission_dir
         sub.runtime.skills.pinned = dict(self.runtime.skills.pinned)
-        res = sub.send(f"[ROLE: {role} | ACCESS: {eff_mode}]\n{task}")
+        self._active_sub = sub
+        try:
+            if self._stop_event.is_set():
+                raise RunCancelledError("Stopped by user.")
+            res = sub.send(f"[ROLE: {role} | ACCESS: {eff_mode}]\n{task}")
+        finally:
+            self._active_sub = None
         # Fold telemetry & modified files back into parent
         for k in ("prompt_tokens", "completion_tokens", "total_tokens", "llm_calls", "tool_calls", "failed_tool_calls"):
             self.usage_totals[k] += sub.usage_totals.get(k, 0)
@@ -627,6 +809,7 @@ class AgentSession:
             self.emit("slash", msg)
             return {"status": "completed", "summary": msg}
         self.emit("user", f"/teamwork {goal}")
+        self._stop_event.clear()
         self.status = "running"
         self._save_state()
         try:
@@ -636,6 +819,8 @@ class AgentSession:
                 access="read_only",
                 max_steps=10,
             )
+            if self._stop_event.is_set():
+                raise RunCancelledError("Stopped by user.")
             builder_access = "edit" if self.runtime.agent_mode == "edit" else "read_only"
             b_notes = self.spawn_subagent(
                 "Builder",
@@ -644,6 +829,8 @@ class AgentSession:
                 access=builder_access,
                 max_steps=16,
             )
+            if self._stop_event.is_set():
+                raise RunCancelledError("Stopped by user.")
             v_notes = self.spawn_subagent(
                 "Reviewer",
                 f"Review git_diff and verify whether the goal is satisfied cleanly without regressions.\nGoal: {goal}\nBuilder summary:\n{b_notes}",
@@ -655,6 +842,10 @@ class AgentSession:
             self.messages.append({"role": "assistant", "content": combined})
             self.emit("assistant", combined)
             return {"status": "completed", "summary": combined}
+        except RunCancelledError:
+            msg = "Stopped `/teamwork` by user request."
+            self.emit("system", msg, {"status": "stopped"})
+            return {"status": "stopped", "summary": msg}
         finally:
             self.status = "idle"
             self._save_state()
@@ -751,7 +942,7 @@ class AgentSession:
             msg = (
                 "Slash commands: `/plan` (read-only), `/edit` (full), `/docker` (default container), `/folder` (local folder), "
                 "`/compact` (shrink context), `/new` (fresh thread), `/learn <name> [notes]` (save SKILL.md), "
-                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/verify [on|off]`, `/pack`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
+                "`/permissions [auto|ask|strict]`, `/limit <tokens>`, `/steps <n>`, `/verify [on|off]`, `/pack`, `/stop`, `/remember <note>`, `/memory`, `/forget <kw>`, `/teamwork <goal>`, `/status`, or `/<skillname>`.\n"
                 f"Available skills: {', '.join('/' + s for s in skills) or '(none)'}"
             )
             self.emit("slash", msg)
@@ -895,6 +1086,12 @@ class AgentSession:
             self.emit("slash", msg)
             return True, {"status": "completed", "summary": msg}
 
+        if cmd in ("stop", "cancel", "abort"):
+            was_running = self.request_stop()
+            msg = "Stop signal sent." if was_running else "No active run to stop."
+            self.emit("slash", msg)
+            return True, {"status": "stopped" if was_running else "completed", "summary": msg}
+
         if cmd == "teamwork":
             return True, self.run_teamwork(rest)
 
@@ -924,6 +1121,7 @@ class AgentSession:
         t_start = time.perf_counter()
         if self.title == "New Chat" and user_text.strip():
             self.title = user_text.strip().splitlines()[0][:48]
+        self._stop_event.clear()
         self.status = "running"
         self._refresh_system_message(user_text)
         self.messages.append({"role": "user", "content": user_text})
@@ -931,7 +1129,7 @@ class AgentSession:
         self._save_state()
 
         schemas = ALL_TOOL_SCHEMAS if self.allow_subagents else BASE_TOOL_SCHEMAS
-        recent_sigs: list[str] = []
+        loop_guard = _ToolLoopGuard()
         verify_rejections = 0
         final_status = "max_steps_reached"
         final_summary = "Reached maximum step limit."
@@ -941,6 +1139,9 @@ class AgentSession:
 
         try:
             for step in range(1, self.max_steps + 1):
+                if self._stop_event.is_set():
+                    raise RunCancelledError("Stopped by user.")
+
                 if len(self.runtime.skills.pinned) > pinned_count:
                     pinned_count = len(self.runtime.skills.pinned)
                     self._refresh_system_message(user_text)
@@ -957,7 +1158,9 @@ class AgentSession:
                     self.messages.append({"role": "user", "content": "SYSTEM: Final step remaining. Conclude and call `finish` now."})
 
                 try:
-                    resp, llm_ms = call_llm(self.messages, schemas, self.cfg)
+                    resp, llm_ms = call_llm(self.messages, schemas, self.cfg, cancel_event=self._stop_event)
+                except RunCancelledError:
+                    raise
                 except Exception as exc:
                     self.emit("error", f"Step {step} LLM error: {exc}")
                     final_status, final_summary = "error", str(exc)
@@ -1030,7 +1233,21 @@ class AgentSession:
                             self.emit("progress", f"Step {step}: {first_line}", {"step": step, "llm_ms": round(llm_ms, 1)})
 
                 finished = False
-                for tc in tool_calls:
+                step_sigs: list[str] = []
+                step_names: list[str] = []
+                step_all_failed = True
+                for tc_idx, tc in enumerate(tool_calls):
+                    if self._stop_event.is_set():
+                        # Close any unexecuted tool_calls cleanly so messages.json stays OpenAI-valid on next turn.
+                        for rem in tool_calls[tc_idx:]:
+                            rfn = rem.get("function") or {}
+                            self.messages.append({
+                                "role": "tool",
+                                "tool_call_id": str(rem.get("id") or f"call_{step}_{tc_idx}"),
+                                "name": str(rfn.get("name", "unknown")),
+                                "content": "STOPPED: Aborted by user.",
+                            })
+                        raise RunCancelledError("Stopped by user.")
                     fn_obj = tc.get("function") or {}
                     name = str(fn_obj.get("name", "")).strip()
                     call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -1075,6 +1292,7 @@ class AgentSession:
 
                     if name == "invoke_subagent" and self.allow_subagents and isinstance(args, dict):
                         t0_s = time.perf_counter()
+                        sig = loop_guard.make_sig(name, args)
                         out_str = self.spawn_subagent(
                             role=str(args.get("role", "Specialist")),
                             task=str(args.get("task", "")),
@@ -1082,11 +1300,13 @@ class AgentSession:
                             max_steps=int(args.get("max_steps", 12)),
                         )
                         elapsed_ms = (time.perf_counter() - t0_s) * 1000.0
+                        was_loop_blocked = False
                     else:
-                        sig = hashlib.sha1(f"{name}:{json.dumps(args, sort_keys=True, default=str)}".encode()).hexdigest()[:12]
-                        recent_sigs.append(sig)
-                        if len(recent_sigs) >= 3 and recent_sigs[-1] == recent_sigs[-2] == recent_sigs[-3]:
-                            out_str = f"ERROR: Repeated identical '{name}' call 3 times. Change approach or finish."
+                        sig = loop_guard.make_sig(name, args)
+                        blocked_msg = loop_guard.pre_check(name, sig)
+                        was_loop_blocked = blocked_msg is not None
+                        if blocked_msg is not None:
+                            out_str = blocked_msg
                             elapsed_ms = 0.0
                         elif isinstance(args, dict) and "_raw_parse_error" in args:
                             out_str = f"ERROR: Malformed JSON args for '{name}'."
@@ -1094,7 +1314,12 @@ class AgentSession:
                         else:
                             out_str, elapsed_ms = self.runtime.dispatch(name, args)
 
-                    is_err = out_str.startswith("ERROR:") or out_str.startswith("BLOCKED") or out_str.startswith("PERMISSION_DENIED")
+                    is_err = was_loop_blocked or is_tool_failure(out_str)
+                    loop_guard.record(name, sig, failed=is_err, blocked=was_loop_blocked)
+                    step_sigs.append(sig)
+                    step_names.append(name)
+                    if not is_err:
+                        step_all_failed = False
                     self.usage_totals["tool_calls"] += 1
                     if is_err:
                         self.usage_totals["failed_tool_calls"] += 1
@@ -1111,6 +1336,17 @@ class AgentSession:
 
                 if finished:
                     break
+                if step_sigs:
+                    abort_reason = loop_guard.check_step_abort(step_sigs, step_all_failed, step_names)
+                    if abort_reason:
+                        final_status = "loop_stopped"
+                        final_summary = (
+                            f"Hard loop guard halted execution at step {step}: {abort_reason} "
+                            "Adjust your prompt or inspect tool outputs before continuing."
+                        )
+                        self.emit("error", final_summary, {"status": "loop_stopped", "step": step})
+                        self.messages.append({"role": "assistant", "content": final_summary})
+                        break
             else:
                 # Reached max_steps without calling finish — always report clearly to the user!
                 self.emit(
@@ -1118,6 +1354,10 @@ class AgentSession:
                     f"Paused at step limit ({self.max_steps} steps). Modified files so far: {self.runtime.modified_files or '(none)'}. Reply `continue` to keep going.",
                     {"status": "max_steps_reached"},
                 )
+        except RunCancelledError:
+            final_status = "stopped"
+            final_summary = "Stopped by user."
+            self.emit("system", final_summary, {"status": "stopped"})
         finally:
             self.status = "idle"
             self._save_state()
