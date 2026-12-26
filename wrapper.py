@@ -146,6 +146,10 @@ class RunCancelledError(Exception):
     """Raised when the user requests immediate stop of an active agent turn."""
 
 
+class BudgetExceededError(Exception):
+    """Raised immediately (<=200ms) when an in-flight LLM call crosses its wall-clock deadline."""
+
+
 _NONZERO_RC_RE = re.compile(r"Return Code:\s*(?!0(?:\s|$))-?\d+")
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _MUTATING_TOOLS = {"write", "edit", "run_shell_command", "run_shell_script"}
@@ -607,8 +611,9 @@ def call_llm(
     timeout: int = 180,
     temperature: float = 0.2,
     cancel_event: threading.Event | None = None,
+    deadline_ts: float | None = None,
 ) -> tuple[dict[str, Any], float]:
-    """Call OpenAI-compatible chat/completions with 7-retry 429/5xx backoff and fast cancel; returns (json, elapsed_ms)."""
+    """Call OpenAI-compatible chat/completions with 7-retry 429/5xx backoff, fast cancel, and hard deadline; returns (json, elapsed_ms)."""
     api_key = cfg.get("api_key", "").strip()
     if not api_key:
         raise RuntimeError(
@@ -631,22 +636,41 @@ def call_llm(
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
 
+    def _check_deadline() -> None:
+        if deadline_ts is not None and time.perf_counter() >= deadline_ts:
+            raise BudgetExceededError("Wall-clock budget exceeded during LLM call.")
+
     def _sleep_cancelable(sec: float) -> None:
+        _check_deadline()
+        wait_cap = sec
+        if deadline_ts is not None:
+            rem_d = deadline_ts - time.perf_counter()
+            if rem_d <= 0:
+                raise BudgetExceededError("Wall-clock budget exceeded before retry.")
+            wait_cap = min(sec, rem_d)
         if cancel_event is not None:
-            if cancel_event.wait(sec):
+            if cancel_event.wait(wait_cap):
                 raise RunCancelledError("Stopped by user.")
         else:
-            time.sleep(sec)
+            time.sleep(wait_cap)
+        _check_deadline()
 
     last_err = ""
     backoffs = (2.0, 4.0, 8.0, 15.0, 25.0, 35.0, 45.0)
     for wait_s in backoffs:
         if cancel_event is not None and cancel_event.is_set():
             raise RunCancelledError("Stopped by user.")
+        _check_deadline()
+        eff_timeout = timeout
+        if deadline_ts is not None:
+            rem_d = deadline_ts - time.perf_counter()
+            if rem_d <= 0.5:
+                raise BudgetExceededError("Wall-clock budget exceeded.")
+            eff_timeout = max(2.0, min(float(timeout), rem_d + 1.0))
         t0 = time.perf_counter()
         try:
-            if cancel_event is None:
-                resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+            if cancel_event is None and deadline_ts is None:
+                resp = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=eff_timeout)
             else:
                 box: dict[str, Any] = {}
                 done = threading.Event()
@@ -654,7 +678,7 @@ def call_llm(
 
                 def _do_post() -> None:
                     try:
-                        r = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=timeout, stream=True)
+                        r = _HTTP_SESSION.post(cfg["url"], headers=headers, json=payload, timeout=eff_timeout, stream=True)
                         if aborted.is_set():
                             try:
                                 r.close()
@@ -670,10 +694,13 @@ def call_llm(
 
                 threading.Thread(target=_do_post, daemon=True).start()
                 while not done.wait(0.2):
-                    if cancel_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
                         aborted.set()
                         raise RunCancelledError("Stopped by user.")
-                if cancel_event.is_set():
+                    if deadline_ts is not None and time.perf_counter() >= deadline_ts:
+                        aborted.set()
+                        raise BudgetExceededError("Wall-clock budget exceeded during LLM call.")
+                if cancel_event is not None and cancel_event.is_set():
                     aborted.set()
                     if "resp" in box:
                         try:
@@ -697,9 +724,10 @@ def call_llm(
                 _sleep_cancelable(sleep_s)
                 continue
             raise RuntimeError(f"LLM API HTTP {resp.status_code}: {resp.text[:300]}")
-        except RunCancelledError:
+        except (RunCancelledError, BudgetExceededError):
             raise
         except requests.RequestException as exc:
+            _check_deadline()
             last_err = f"{type(exc).__name__}: {exc}"
             _sleep_cancelable(wait_s)
 
@@ -1899,10 +1927,11 @@ class AgentSession:
                 if step == self.max_steps - 1:
                     self.messages.append({"role": "user", "content": "SYSTEM: Final step remaining. Conclude and call `finish` now."})
 
-                # Cap HTTP timeout to remaining deadline (with sane floor so a valid in-flight response can return)
+                # Cap HTTP timeout and hard deadline to remaining wall-clock budget (no post-deadline retries!)
                 llm_timeout = 180
+                call_deadline = (t_start + turn_budget_s) if turn_budget_s is not None else None
                 if rem is not None:
-                    llm_timeout = max(12, min(180, int(rem) + 8))
+                    llm_timeout = max(8, min(180, int(rem) + 2))
 
                 try:
                     resp, llm_ms = call_llm(
@@ -1912,9 +1941,16 @@ class AgentSession:
                         max_tokens=step_max_tokens,
                         timeout=llm_timeout,
                         cancel_event=self._stop_event,
+                        deadline_ts=call_deadline,
                     )
                 except RunCancelledError:
                     raise
+                except BudgetExceededError:
+                    raw_fin = _force_budget_synthesis(f"{int(turn_budget_s or 0)}s budget elapsed mid-call")
+                    final_status = "budget_reached"
+                    final_summary = _ensure_reply_intent_header(raw_fin) if (self.allow_subagents and self.turn_control_enabled) else raw_fin
+                    self.emit("assistant", final_summary, {"status": "budget_reached"})
+                    break
                 except Exception as exc:
                     self.emit("error", f"Step {step} LLM error: {exc}")
                     final_status, final_summary = "error", str(exc)
