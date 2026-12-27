@@ -235,6 +235,34 @@ class ServerPolicyTests(unittest.TestCase):
                 conn.close()
         self.request("DELETE", path)
 
+    def test_full_transcript_and_edit_branch(self):
+        self.register()
+        state = self.create(execution_mode="folder", max_steps=500)
+        path = f"/api/sessions/{state['id']}"
+        source = server._SESSIONS[f"owner:{state['id']}"]
+        log = source.session_dir / "events.jsonl"
+        log.write_text("".join(json.dumps({"type": "progress", "text": str(i)}) + "\n" for i in range(305)))
+        source.emit("user", "question")
+        source.emit("tool", "read", {"full_output": "complete output"})
+        source.emit("assistant", "old answer")
+        source.emit("user", "later")
+        before = log.read_bytes()
+        events = self.request("GET", path + "/transcript")[1]["events"]
+        self.assertEqual(len(events), 309)
+        self.assertEqual(events[306]["meta"]["full_output"], "complete output")
+        self.assertEqual(self.request("GET", path)[1]["events"][-2]["event_id"], 308)
+        self.assertEqual(self.request("POST", path + "/branch", {"event_id": 307, "text": "bad"})[0], 409)
+        status, branch = self.request("POST", path + "/branch", {"event_id": 308, "text": "new answer"})
+        self.assertEqual(status, 201)
+        session = server._SESSIONS[f"owner:{branch['id']}"]
+        self.assertNotEqual(session.workspace_dir, source.workspace_dir)
+        self.assertEqual(session.max_steps, 500)
+        self.assertEqual(session.messages[1:], [
+            {"role": "user", "content": "question"}, {"role": "assistant", "content": "new answer"},
+        ])
+        self.assertEqual(log.read_bytes(), before)
+        self.assertEqual(self.request("GET", f"/api/sessions/{branch['id']}")[1]["events"][-1]["text"], "new answer")
+
     def test_reject_unapproved_workspaces_and_symlinked_runs(self):
         self.register()
         link = self.project / "link"

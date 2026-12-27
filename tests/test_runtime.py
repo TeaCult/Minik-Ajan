@@ -235,6 +235,18 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
         self.assertTrue(result["tool_trace"][0]["error"])
         self.assertIn("Unknown tool", session.messages[-2]["content"])
 
+    def test_worker_events_distinguish_repeated_roles(self):
+        session = self.session(execution_mode="folder")
+        with patch("wrapper.call_llm", side_effect=[reply("", tool("list")), reply("done")] * 2):
+            for _ in range(2):
+                session.spawn_subagent("Researcher", "inspect")
+        events = [json.loads(line) for line in (session.session_dir / "events.jsonl").read_text().splitlines()]
+        ids = {event["meta"]["worker_id"] for event in events}
+        self.assertEqual(len(ids), 2)
+        for worker in ids:
+            kinds = [event["type"] for event in events if event["meta"]["worker_id"] == worker]
+            self.assertEqual(kinds, ["team", "progress", "tool", "team"])
+
     def test_step_limit_above_200_and_off_survive_reload(self):
         session = self.session(execution_mode="folder", double_check=False)
         session.send("/steps 500")

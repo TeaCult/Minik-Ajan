@@ -270,7 +270,7 @@ def _get_session(username: str, sid: str) -> AgentSession | None:
         return sess
 
 
-def _create_session(username: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _create_session(username: str, payload: dict[str, Any], history: list[dict] | None = None) -> dict[str, Any]:
     sid = f"chat_{uuid.uuid4().hex[:8]}"
     sdir = _user_dir(username) / "chats" / sid
     ws = POLICY.workspace(username, sid, payload.get("workspace", ""), create=True)
@@ -289,7 +289,21 @@ def _create_session(username: str, payload: dict[str, Any]) -> dict[str, Any]:
         permission_policy=str(payload.get("permission_policy") or "auto").lower(),
         access_scope=scope, title=str(payload.get("title") or "New Chat")[:48],
         context_limit_tokens=ctx_lim, max_steps=m_steps,
+        budget_enabled=payload.get("budget_enabled"), budget_override_s=payload.get("budget_override_s"),
+        swarm_mode=payload.get("swarm_mode"),
     )
+    if history:
+        # Restore the visible dialogue without replaying any tool calls.
+        sess._refresh_system_message()
+        for event in history:
+            if event["type"] in ("user", "assistant"):
+                sess.messages.append({"role": event["type"], "content": event["text"]})
+            elif event["type"] == "slash" and event["text"].startswith("Started fresh conversation thread"):
+                del sess.messages[1:]
+        sess._save_state()
+        with (sdir / "events.jsonl").open("x", encoding="utf-8") as log:
+            for event in history:
+                log.write(json.dumps(event, ensure_ascii=False) + "\n")
     ck = _cache_key(username, sid)
     with _CACHE_LOCK:
         _SESSIONS[ck] = sess
@@ -318,8 +332,8 @@ def _list_sessions(username: str) -> list[dict[str, Any]]:
     return items
 
 
-def _read_events(sdir: Path, limit: int = 300) -> tuple[list[dict[str, Any]], int]:
-    """Return recent complete events and the absolute cursor for the live stream."""
+def _read_events(sdir: Path, limit: int | None = 300) -> tuple[list[dict[str, Any]], int]:
+    """Use the same line numbers for historical events, live events and edits."""
     from collections import deque
 
     recent = deque(maxlen=limit)
@@ -329,17 +343,51 @@ def _read_events(sdir: Path, limit: int = 300) -> tuple[list[dict[str, Any]], in
             for line in log:
                 if not line.endswith(b"\n"):
                     break
-                recent.append(line)
                 count += 1
+                recent.append((count, line))
     except FileNotFoundError:
         pass
     events = []
-    for line in recent:
+    for number, line in recent:
         try:
-            events.append(browser_event(json.loads(line)))
+            event = json.loads(line)
         except ValueError:
             continue
+        if isinstance(event, dict):
+            event["event_id"] = number
+            events.append(browser_event(event) if limit is not None else event)
     return events, count
+
+
+def _branch_session(user: str, sid: str, directory: Path, body: dict) -> dict:
+    """Fork an idle chat at a visible message, using a fresh workspace."""
+    text = body.get("text")
+    number = body.get("event_id")
+    if not isinstance(text, str) or not text.strip() or type(number) is not int:
+        raise PolicyError("Choose a message and enter its replacement.")
+    with _CACHE_LOCK:
+        key = _cache_key(user, sid)
+        if key in _WORKERS or key in _STOPPING:
+            raise PolicyError("Wait for the current turn to finish before editing.")
+        state, _ = _session_state(user, sid, directory)
+        events, _ = _read_events(directory, limit=None)
+    history = [event for event in events if event["event_id"] <= number]
+    if not history or history[-1]["event_id"] != number or history[-1].get("type") not in ("user", "assistant"):
+        raise PolicyError("Select a user message or main agent reply.")
+    target = history[-1]
+    if target.get("meta", {}).get("steering"):
+        raise PolicyError("Select a regular message.")
+    target.update(text=text, meta={"edited": True})
+    for event in history:
+        event.pop("event_id")
+    settings = {
+        name: state[name] for name in (
+            "execution_mode", "agent_mode", "max_steps", "context_limit_tokens",
+            "budget_enabled", "budget_override_s", "swarm_mode",
+        ) if name in state
+    }
+    settings["title"] = "Edit · " + state.get("title", sid)
+    return _create_session(user, settings, history)
 
 
 def _event_offset(value: str) -> int:
@@ -522,7 +570,7 @@ class MinikHandler(BaseHTTPRequestHandler):
             return self._send_json({"username": user, "memory": text})
         if path == "/api/sessions":
             return self._send_json(_list_sessions(user))
-        match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})(?:/(stream|payload))?", path)
+        match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})(?:/(stream|payload|transcript))?", path)
         if not match:
             return self._send_json({"error": "not found"}, 404)
         return self._get_chat(user, *match.groups(), urllib.parse.parse_qs(parsed.query))
@@ -535,6 +583,9 @@ class MinikHandler(BaseHTTPRequestHandler):
             state, workspace = _session_state(user, sid, directory)
         except PolicyError as exc:
             return self._send_json({"error": str(exc)}, 403)
+        if action == "transcript":
+            events, _ = _read_events(directory, limit=None)
+            return self._send_json({"events": events})
         if action == "payload":
             return self._send_archive(sid, workspace / "PAYLOAD.zip")
         if action == "stream":
@@ -588,6 +639,7 @@ class MinikHandler(BaseHTTPRequestHandler):
                 event = browser_event(json.loads(line))
             except ValueError:
                 continue
+            event["event_id"] = sent
             data = json.dumps(event, ensure_ascii=False).encode("utf-8")
             self.wfile.write(f"id: {sent}\ndata: ".encode() + data + b"\n\n")
 
@@ -635,16 +687,24 @@ class MinikHandler(BaseHTTPRequestHandler):
             except PolicyError as exc:
                 return self._send_json({"error": str(exc)}, 403)
 
-        match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})/(send|permission|stop)", path)
+        match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})/(send|permission|stop|branch)", path)
         if not match:
             return self._send_json({"error": "not found"}, 404)
         sid, action = match.groups()
         directory = _valid_user_sid(user, sid)
         if not directory or not directory.exists():
             return self._send_json({"error": "session not found"}, 404)
+        if action == "branch":
+            return self._edit_chat(user, sid, directory, body)
         if action == "permission":
             return self._answer_permission(user, sid, directory, body)
         return self._send_turn(user, sid, action, body)
+
+    def _edit_chat(self, user: str, sid: str, directory: Path, body: dict) -> None:
+        try:
+            return self._send_json(_branch_session(user, sid, directory, body), 201)
+        except PolicyError as exc:
+            return self._send_json({"error": str(exc)}, 409)
 
     def _authenticate(self, body: dict, *, register: bool) -> None:
         uname = str(body.get("username") or "").strip()

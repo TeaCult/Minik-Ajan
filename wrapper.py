@@ -681,8 +681,8 @@ class AgentSession:
         summary = f"{call.name}({args[:110]}) -> {len(output)}c in {elapsed:.0f}ms"
         self.emit("tool", summary + (" [ERR]" if failed else ""), {
             "tool": call.name, "elapsed_ms": round(elapsed, 1), "error": failed,
-            "preview": output[:600], "full_output": output[:turn.max_tool_chars],
-            "full_args": args[:2000], "trimmed": len(output) > 600 or len(args) > 110,
+            "preview": output[:600], "full_output": output,
+            "full_args": args, "trimmed": len(output) > 600 or len(args) > 110,
             "total_chars": len(output),
         })
         if len(output) <= turn.max_tool_chars:

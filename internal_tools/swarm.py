@@ -32,15 +32,16 @@ def spawn_subagent(
         ok, info = session.runtime.ensure_docker_container()
         if not ok:
             return info
+    worker = {"worker_id": uuid.uuid4().hex, "role": role}
     session.emit(
         "team",
         f"Spawning team member [{role}] (access={eff_mode}, perm={session.runtime.permission_policy}, budget={budget_s or 'auto'}s): {task[:140]}",
-        {"role": role, "access": eff_mode, "permission_policy": session.runtime.permission_policy},
+        {**worker, "access": eff_mode, "permission_policy": session.runtime.permission_policy},
     )
     sub = type(session)(
         workspace_dir=session.workspace_dir,
         session_dir=None,  # isolated ephemeral context
-        session_id=f"{session.session_id}_{role.lower()[:8]}_{uuid.uuid4().hex[:4]}",
+        session_id=f"{session.session_id}_{role.lower()[:8]}_{worker['worker_id'][:4]}",
         execution_mode=session.runtime.execution_mode,
         agent_mode=eff_mode,
         permission_policy=session.runtime.permission_policy,
@@ -71,7 +72,7 @@ def spawn_subagent(
     sub.runtime.permission_dir = session.runtime.permission_dir
     sub.runtime._container_owner = session.runtime
     sub.runtime.skills.pinned = dict(session.runtime.skills.pinned)
-    sub._parent_emit = lambda t, txt, m: session.emit(t, f"[{role}] {txt}", m)
+    sub._parent_emit = lambda t, txt, m: session.emit(t, f"[{role}] {txt}", {**m, **worker})
     with session._state_lock:
         session._active_subs.add(sub)
     try:
@@ -97,9 +98,9 @@ def spawn_subagent(
         "team",
         full_team[:320],
         {
-            "role": role,
+            **worker,
             "status": res["status"],
-            "full_text": full_team[:14_000],
+            "full_text": full_team,
             "trimmed": len(full_team) > 320,
             "total_chars": len(full_team),
         },

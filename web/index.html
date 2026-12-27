@@ -97,6 +97,16 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); font-weight:600; }
 .turn-tools { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:10px; padding:7px 11px; font-size:12px; }
 .turn-tools > summary { cursor:pointer; color:var(--mut); font-weight:600; user-select:none; }
+.worker { border:1px solid var(--bd); border-radius:8px; padding:7px 10px; }
+.worker > summary { cursor:pointer; font-weight:600; color:var(--tx); overflow-wrap:anywhere; }
+.message-actions { display:flex; gap:6px; justify-content:flex-end; margin-top:6px; }
+.message-actions .btn, .chat-actions .btn { font-size:11px; padding:3px 8px; white-space:nowrap; }
+.chat-actions { display:flex; gap:6px; }
+header.slim { flex-wrap:wrap; }
+#slimStats { overflow:hidden; text-overflow:ellipsis; }
+#editDialog { width:min(680px,94vw); color:var(--tx); background:var(--panel); border:1px solid var(--bd); border-radius:12px; }
+#editDialog::backdrop { background:#0008; }
+#editText { width:100%; height:42vh; resize:vertical; padding:12px; font:inherit; background:var(--bg); color:var(--tx); border:1px solid var(--bd); }
 .turn-tools-body { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
 .working-bar { display:none; align-items:center; gap:8px; max-width:1200px; width:calc(100% - 48px); margin:0 auto 6px; padding:6px 12px; border-radius:8px; background:var(--card); font-size:12px; color:var(--mut); }
 .working-bar.show { display:flex; }
@@ -243,6 +253,10 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
   <header class="slim">
     <strong id="activeTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select or create a chat</strong>
     <div id="slimStats" style="color:var(--mut);font-size:11.5px;white-space:nowrap"></div>
+    <div class="chat-actions">
+      <button class="btn" id="copyChat">Copy chat</button>
+      <button class="btn" id="saveChat">Save chat</button>
+    </div>
   </header>
 
   <div class="feed" id="feed"></div>
@@ -278,18 +292,38 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
   <div><h4>Git Diff</h4><pre id="gitDiff">(none)</pre></div>
 </aside>
 
+<dialog id="editDialog">
+  <strong>Edit message</strong>
+  <p>Continue in a new chat with a fresh workspace. The original chat stays available.</p>
+  <textarea id="editText" aria-label="Edited message"></textarea>
+  <div id="editError" role="alert"></div>
+  <div class="message-actions">
+    <button class="btn" id="cancelEdit">Cancel</button>
+    <button class="btn primary" id="applyEdit">Create branch</button>
+  </div>
+</dialog>
+
 <script>
 let activeId = null, es = null, currentState = null, currentUser = null, curTurnTools = null;
 let showFullOutput = localStorage.getItem('minik_full_output') === '1';
 let feedEvents = [];
 const $ = id => document.getElementById(id);
 
-// Background events can grow the feed without changing the reader's intent.
-let followReplies = true;
+// Once the reader scrolls up, only the end of the turn resumes following.
+let scrollPaused = false;
+let lastScrollTop = 0;
 $('feed').onscroll = () => {
-  const feed = $('feed');
-  followReplies = feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 8;
+  const top = $('feed').scrollTop;
+  if (top < lastScrollTop) scrollPaused = true;
+  lastScrollTop = top;
 };
+
+function scrollToEnd() {
+  const feed = $('feed');
+  feed.scrollTop = feed.scrollHeight;
+  lastScrollTop = feed.scrollTop;
+  scrollPaused = false;
+}
 
 function mk(tag, cls, text) {
   const el = document.createElement(tag);
@@ -363,23 +397,119 @@ function rerenderFeed() {
   feedEvents.forEach(e => renderEvent(e, false));
   feed.querySelectorAll('details').forEach((panel, i) => { panel.open = open[i]; });
   feed.scrollTop = top;
+  lastScrollTop = feed.scrollTop;
 }
 
 const markdownTags = new Set('p h1 h2 h3 h4 h5 h6 blockquote ol ul li strong em s code a br hr table thead tbody tr th td'.split(' '));
 
+async function copyText(button, text) {
+  const label = button.textContent;
+  button.disabled = true;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'Copied';
+  } catch {
+    button.textContent = 'Copy failed';
+  }
+  setTimeout(() => { button.textContent = label; button.disabled = false; }, 1600);
+}
+
+function copyButton(text) {
+  const button = mk('button', 'btn', 'Copy');
+  button.onclick = () => copyText(button, text);
+  return button;
+}
+
+function messageBox(box, ev) {
+  const actions = mk('div', 'message-actions');
+  actions.append(copyButton(ev.meta?.full_text || ev.text));
+  if ((ev.type === 'user' || ev.type === 'assistant') && !ev.meta?.steering && ev.event_id) {
+    const edit = mk('button', 'btn', 'Edit');
+    edit.onclick = () => openEditor(ev);
+    actions.append(edit);
+  }
+  box.append(actions);
+  return box;
+}
+
+function openEditor(ev) {
+  const dialog = $('editDialog');
+  const button = $('applyEdit');
+  const id = activeId;
+  $('editText').value = ev.text;
+  $('editError').textContent = '';
+  button.onclick = async () => {
+    const text = $('editText').value;
+    if (!text.trim()) {
+      $('editError').textContent = 'Enter a message.';
+      return;
+    }
+    button.disabled = true;
+    try {
+      const response = await api('/api/sessions/' + id + '/branch', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({event_id: ev.event_id, text})
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        $('editError').textContent = data.error;
+        return;
+      }
+      dialog.close();
+      await selectChat(data.id);
+    } catch {
+      $('editError').textContent = 'Could not create the branch.';
+    } finally {
+      button.disabled = false;
+    }
+  };
+  dialog.showModal();
+}
+
+$('cancelEdit').onclick = () => $('editDialog').close();
+
+function transcriptLine(ev) {
+  const meta = ev.meta || {};
+  const role = meta.role ? ev.type + ' · ' + meta.role : ev.type;
+  const title = '[' + ev.ts + '] ' + role;
+  if (ev.type === 'tool') {
+    const call = meta.full_args ? meta.tool + '(' + meta.full_args + ')' : ev.text;
+    return [title, call, meta.full_output || meta.preview || ''].join('\n');
+  }
+  return title + '\n' + (meta.full_text || ev.text);
+}
+
+async function exportChat(button, save) {
+  if (!activeId || button.disabled) return;
+  const id = activeId;
+  const label = button.textContent;
+  button.disabled = true;
+  try {
+    const response = await api('/api/sessions/' + id + '/transcript');
+    if (!response.ok) throw new Error('Unavailable');
+    const data = await response.json();
+    const text = data.events.map(transcriptLine).join('\n\n');
+    if (!save) return await copyText(button, text);
+    const link = mk('a');
+    link.href = URL.createObjectURL(new Blob([text], {type:'text/plain;charset=utf-8'}));
+    link.download = id + '.txt';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch {
+    button.textContent = 'Export failed';
+    setTimeout(() => { button.textContent = label; }, 1600);
+  } finally {
+    if (save || button.textContent === 'Export failed') button.disabled = false;
+  }
+}
+
+$('copyChat').onclick = () => exportChat($('copyChat'), false);
+$('saveChat').onclick = () => exportChat($('saveChat'), true);
+
 function codeBlock(node) {
   const group = mk('div', 'code-block');
   const header = mk('div', 'code-header');
-  const copy = mk('button', 'btn', 'Copy');
-  copy.onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(node.text);
-      copy.textContent = 'Copied';
-    } catch {
-      copy.textContent = 'Select code to copy';
-    }
-    setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
-  };
+  const copy = copyButton(node.text);
   header.append(mk('span', '', node.language || 'Code'), copy);
   const pre = mk('pre');
   pre.append(mk('code', '', node.text));
@@ -418,66 +548,101 @@ function markdownMessage(event) {
   return box;
 }
 
+function activityPanel(parent, cls, label) {
+  const panel = mk('details', cls);
+  const summary = mk('summary', '', label);
+  const body = mk('div', 'turn-tools-body');
+  panel.append(summary, body);
+  parent.append(panel);
+  return {summary, body, calls: 0};
+}
+
+function workerPanel(ev, tray) {
+  // Pre-ID logs identify workers by the role prefix on their progress and tools.
+  const role = ev.meta?.role || ev.text?.match(/^\[([^\]]+)\] /)?.[1];
+  if (!role) return null;
+  const id = ev.meta?.worker_id || role;
+  let worker = tray.workers.get(id);
+  if (!worker && (ev.type === 'team' || ev.meta?.worker_id)) {
+    worker = activityPanel(tray.body, 'worker', role);
+    worker.role = role;
+    worker.status = 'running';
+    tray.workers.set(id, worker);
+  }
+  return worker;
+}
+
+function toolPanel(ev) {
+  const d = mk('details', 'tool');
+  const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
+  const totalChars = Number(ev.meta?.total_chars || (ev.meta?.preview || '').length);
+  const sumLabel = (showFullOutput && ev.meta?.full_args)
+    ? `[${ev.ts}] ${ev.meta.tool || 'tool'}(${ev.meta.full_args}) -> ${totalChars}c in ${Math.round(Number(ev.meta.elapsed_ms) || 0)}ms${ev.meta.error ? ' [ERR]' : ''}`
+    : `[${ev.ts}] ${ev.text}` + ((!showFullOutput && isTrimmed) ? ' <ui-show-trimmed>' : '');
+  d.append(mk('summary', '', sumLabel));
+  const shownOut = showFullOutput ? (ev.meta?.full_output || ev.meta?.preview || '') : (ev.meta?.preview || '');
+  if (shownOut) d.append(mk('pre', '', shownOut));
+  if (!showFullOutput && isTrimmed) {
+    d.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing ${Math.min(600, totalChars)} of ${totalChars.toLocaleString()} chars — switch to "Output: Full" to see everything>`));
+  }
+  if (shownOut) d.append(copyButton(ev.meta.full_output || shownOut));
+  return d;
+}
+
+function teamMessage(ev) {
+  const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
+  const bodyTxt = (showFullOutput && ev.meta?.full_text) ? ev.meta.full_text : (ev.text || '');
+  const box = markdownMessage(bodyTxt === ev.text ? ev : {
+    type: 'team', text: bodyTxt, markdown: ev.full_markdown
+  });
+  if (!showFullOutput && isTrimmed) {
+    box.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing 320 of ${(ev.meta?.total_chars || bodyTxt.length).toLocaleString()} chars — switch to "Output: Full" to inspect full brief>`));
+  }
+  return box;
+}
+
+function renderActivity(ev) {
+  if (!curTurnTools) {
+    curTurnTools = activityPanel($('feed'), 'turn-tools', 'Activity');
+    curTurnTools.workers = new Map();
+  }
+  const tray = curTurnTools;
+  const worker = workerPanel(ev, tray);
+  const parent = worker || tray;
+  if (ev.type === 'tool') {
+    parent.body.append(toolPanel(ev));
+    tray.calls++;
+    if (worker) worker.calls++;
+  } else if (ev.type === 'team') {
+    parent.body.append(messageBox(teamMessage(ev), ev));
+    if (worker && ev.meta?.status) worker.status = ev.meta.status;
+  } else {
+    parent.body.append(messageBox(mk('div', 'msg progress', ev.text), ev));
+  }
+  if (worker) {
+    worker.summary.textContent = worker.role + ' · ' + worker.status + ' · ' + worker.calls + ' tools';
+  }
+  tray.summary.textContent = 'Activity · ' + tray.workers.size + ' agents · ' + tray.calls + ' tools';
+}
+
 function renderEvent(ev, record = true) {
   if (record) feedEvents.push(ev);
   const feed = $('feed');
-  const isSteering = Boolean(ev.meta && ev.meta.steering);
-  if ((ev.type === 'user' && !isSteering) || ev.type === 'assistant' || ev.type === 'slash') {
+  const steering = ev.type === 'user' && ev.meta?.steering;
+  if ((ev.type === 'user' && !steering) || ev.type === 'assistant' || ev.type === 'slash' || ev.type === 'usage') {
     curTurnTools = null;
   }
-  if (ev.type === 'tool') {
-    if (!curTurnTools) {
-      const grp = mk('details', 'turn-tools');
-      const sum = mk('summary', '', 'Tools used in this turn (0 calls)');
-      const body = mk('div', 'turn-tools-body');
-      grp.append(sum, body);
-      grp._sum = sum; grp._body = body; grp._count = 0; grp._err = 0; grp._ms = 0;
-      curTurnTools = grp;
-      feed.append(grp);
-    }
-    const d = mk('details', 'tool');
-    const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
-    const totalChars = Number(ev.meta?.total_chars || (ev.meta?.preview || '').length);
-    const sumLabel = (showFullOutput && ev.meta?.full_args)
-      ? `[${ev.ts}] ${ev.meta.tool || 'tool'}(${ev.meta.full_args}) -> ${totalChars}c in ${Math.round(Number(ev.meta.elapsed_ms) || 0)}ms${ev.meta.error ? ' [ERR]' : ''}`
-      : `[${ev.ts}] ${ev.text}` + ((!showFullOutput && isTrimmed) ? ' <ui-show-trimmed>' : '');
-    d.append(mk('summary', '', sumLabel));
-    const shownOut = showFullOutput ? (ev.meta?.full_output || ev.meta?.preview || '') : (ev.meta?.preview || '');
-    if (shownOut) d.append(mk('pre', '', shownOut));
-    if (!showFullOutput && isTrimmed) {
-      d.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing ${Math.min(600, totalChars)} of ${totalChars.toLocaleString()} chars — switch to "Output: Full" to see everything>`));
-    }
-    curTurnTools._body.append(d);
-    curTurnTools._count += 1;
-    if (ev.meta && ev.meta.error) curTurnTools._err += 1;
-    curTurnTools._ms += Number(ev.meta?.elapsed_ms) || 0;
-    const errTxt = curTurnTools._err ? ` · ${curTurnTools._err} err` : '';
-    curTurnTools._sum.textContent = `Tools used in this turn (${curTurnTools._count} call${curTurnTools._count === 1 ? '' : 's'}${errTxt} · ${(curTurnTools._ms / 1000).toFixed(2)}s)`;
-  } else if (ev.type === 'assistant') {
-    feed.append(markdownMessage(ev));
-  } else if (ev.type === 'team') {
-    const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
-    const bodyTxt = (showFullOutput && ev.meta?.full_text) ? ev.meta.full_text : (ev.text || '');
-    const box = markdownMessage(bodyTxt === ev.text ? ev : {
-      type: 'team', text: bodyTxt, markdown: ev.full_markdown
-    });
-    if (!showFullOutput && isTrimmed) {
-      box.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing 320 of ${(ev.meta?.total_chars || bodyTxt.length).toLocaleString()} chars — switch to "Output: Full" to inspect full brief>`));
-    }
-    feed.append(box);
-  } else if (ev.type === 'usage') {
-    feed.append(mk('div', 'msg system', `Telemetry: ${ev.text}`));
-  } else if (ev.type === 'progress') {
-    feed.append(mk('div', 'msg progress', `🔵 ${ev.text || ''}`));
-  } else if (ev.type === 'critic') {
-    const h = (ev.meta && ev.meta.health) || 'ok';
-    feed.append(mk('div', `msg critic ${h}`, `🟣 Meta-Cog: ${ev.text || ''}`));
-  } else if (ev.type === 'user' && isSteering) {
-    feed.append(mk('div', 'msg user steering', `[live] ${ev.text || ''}`));
-  } else {
-    feed.append(mk('div', `msg ${ev.type || 'system'}`, ev.text || ''));
+  if (['tool', 'team', 'progress'].includes(ev.type)) {
+    renderActivity(ev);
+    return;
   }
-  if (record && followReplies && ev.type === 'assistant') feed.scrollTop = feed.scrollHeight;
+  const text = steering ? '[live] ' + ev.text : ev.text;
+  const box = ev.type === 'assistant' ? markdownMessage(ev) :
+    mk('div', 'msg ' + (ev.type === 'usage' ? 'system' : ev.type) + (steering ? ' steering' : ''), text);
+  if (ev.type === 'usage') box.textContent = 'Telemetry: ' + text;
+  if (ev.type === 'critic') box.classList.add(ev.meta?.health || 'ok');
+  feed.append(messageBox(box, ev));
+  if (record && (ev.type === 'usage' || (ev.type === 'assistant' && !scrollPaused))) scrollToEnd();
 }
 
 function renderSlashBar(skills) {
@@ -595,11 +760,10 @@ async function selectChat(id) {
   renderState(data.state);
   $('gitDiff').textContent = data.git_diff || '(none)';
   curTurnTools = null;
-  feedEvents = [];
   $('feed').replaceChildren();
-  data.events.forEach(e => renderEvent(e));
-  followReplies = true;
-  $('feed').scrollTop = $('feed').scrollHeight;
+  feedEvents = data.events;
+  feedEvents.forEach(e => renderEvent(e, false));
+  scrollToEnd();
   updatePerm(data.pending_permission);
   es = new EventSource(`/api/sessions/${id}/stream?offset=${data.total_events}`);
   es.onmessage = e => {
