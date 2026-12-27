@@ -54,7 +54,7 @@ flowchart LR
 
     subgraph CORE["AgentSession Control Plane (wrapper.py)"]
         LOOP["ReAct Execution Loop<br/>+ Mid-Flight _inbox Drain"]
-        MC["6th-Sense Meta-Cog<br/>Jev JSON Watchdog"]
+        MC["6th-Sense Meta-Cog<br/>Progress Critic"]
         UG["Urgency & Budget<br/>45% / 20% / 0% Gates"]
         FC["Fact-Check Guard<br/>Fetch URL Guard"]
         TC["Turn Control<br/>Loop Breaker + Intent"]
@@ -91,10 +91,11 @@ Minik-Ajan v3.1 separates **process-health sensing**, **criticality prioritizati
 
 **The 6th-Sense Pattern:** Autonomous agents operating over untrusted web pages, shell outputs, and multi-agent fan-outs can drift, hallucinate, or absorb malicious external effects (prompt injection, poisoned tool payloads, or unexpected environment manipulation) while their main reasoning loop appears normal. Rather than paying for heavy verification on every turn, **6th-Sense Meta-Cognition** acts as a fast proprioceptive anomaly check: whenever the trajectory smells wrong—internal failure or suspicious outside influence—it becomes the trigger layer to steer, abort, or escalate to heavier inspection (routing audits to a larger `CRITIC_MODEL`, or triggering deeper deterministic/DSL-style and LLM-based verification).
 
-**What `v3.1` executes today (`run_meta_critic` in `wrapper.py`):**
+**How the progress critic works** ([review.py](internal_tools/review.py))
 
-- **Out-of-band watchdog:** Audits compact step and tool-trace digests every two model steps and immediately after sub-agent fan-outs, isolated from the active worker's conversational thread.
-- **Strict JSON verdict (`health` / `issue` / `steer`):** Returns `{"health": "ok" | "warn" | "abort", "issue": "...", "steer": "..."}` via fast non-thinking local Ollama `/api/chat` (`think: false`, `format: "json"`, ~1–3s) or routes the audit to any stronger model set in `CRITIC_MODEL`.
+- **Progress critic:** Reviews recent tool results in a separate model call every two steps and after sub-agent fan-outs.
+- **Model selection:** The critic uses the current chat model by default. Set `CRITIC_MODEL` to choose another model on the same provider.
+- **Structured verdict:** The critic returns JSON with `health` (`ok`, `warn` or `abort`), `issue` and `steer`. For local Ollama, it first tries `/api/chat` with `think: false` and JSON output.
 - **Mid-flight intervention & deterministic companions:** Injects a concise `steer` correction on `warn` and halts fatal grounding collapse or failure loops on `abort`, pairing with 0ms mechanical checks (`/fact-check` URL provenance, `_ToolLoopGuard`, and `REDACT_SECRETS`) and providing a clean extension seam for automated larger-model or DSL-rule escalation hooks on anomaly.
 
 ### 2. Urgency-Criticality First (`/urgency on|off`) & Wall-Clock Budget (`/budget <sec|auto|off>`)
@@ -136,7 +137,7 @@ Set controls in the Web UI sidebar, via `/` commands, or at startup via environm
 | :--- | :--- | :--- | :--- |
 | /gpu | on or off | MINIK_GPU_MONITOR=0 | Monitor local GPU memory and adapt worker and context limits. |
 | /verify | on or off | MINIK_VERIFY=0 | Request an additional model audit after tool use. Python syntax checks still run on explicit completion. |
-| `/meta-cog` | `on \| off` | `MINIK_META_COG=0` | 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + mid-flight `steer`). |
+| `/meta-cog` | `on \| off` | `MINIK_META_COG=0` | Progress critic (`ok \| warn \| abort` + mid-flight `steer`). |
 | `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=0` | Checks proposed web_fetch_txt URLs against known sources when available, with RSS and prefix exceptions + pins `SKILLS/fact-check/SKILL.md`. |
 | `/urgency` | `on \| off` | `MINIK_URGENCY=1` | Critical-info-first ordering, `2,560`-token cap, and `45% / 20% / 0%` compression gates when paired with `/budget`. |
 | `/budget` | `<sec> \| auto \| off` | `MINIK_DEFAULT_BUDGET=1` (`30s` / `120s`) | Independent wall-clock deadline (`MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S`) enforced down to HTTP socket cancellation. |
@@ -222,7 +223,7 @@ Measured on an unconstrained 4-worker parallel news cross-check swarm (`OLLAMA_N
 | **Workers & Status** | 4 parallel workers · `completed` |
 | **Total Wall Time & Tokens** | `374s` · `185.6K` total tokens (`48.2K` completion) · `$0.00` local cost |
 | **Peak GPU VRAM** | `6.85 GB / 17.16 GB` (`39.9%`, governed well below `90%` ceiling) |
-| **6th-Sense `/meta-cog`** | 2 Jev JSON audits (`1.47s`, `2.52s`, both `[OK]`) |
+| **6th-Sense `/meta-cog`** | 2 progress checks (`1.47s`, `2.52s`, both `[OK]`) |
 | **`/fact-check` Guard** | Screens fetch URLs before tool execution. Final answer claims require a separate check. |
 | **Socket Cancellation Check** | Stop / deadline hangup verified in `1.20s` (`Ollama cancel task` -> `all slots are idle`) |
 
@@ -377,7 +378,7 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 
 | Command | Action |
 | :--- | :--- |
-| `/meta-cog [on\|off]` | Toggle 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + `steer`) |
+| `/meta-cog [on\|off]` | Toggle the progress critic (`ok \| warn \| abort` + `steer`) |
 | `/fact-check [on\|off\|<claim>]` | Toggle the fetch URL guard and `fact-check` skill (or run a check immediately) |
 | `/urgency [on\|off]` | Toggle critical-info-first policy and `45% / 20% / 0%` compression gates |
 | `/model [provider model]` / `/model worker <provider> [model]` | List or select the main and worker models |
@@ -429,7 +430,7 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | `LLM_PROVIDER`, `MODEL_NAME` | Auto | Select provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model slug |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server for discovery and model calls |
 | `DEEPSEEK_URL`, `DEEPINFRA_URL`, `OPENROUTER_URL` | Provider defaults | Custom OpenAI-compatible base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`) |
-| `CRITIC_MODEL` | Active `MODEL_NAME` | Dedicated model for `/meta-cog` Jev JSON health checks |
+| `CRITIC_MODEL` | Current chat model | Optional model override for the progress critic on the same provider |
 | MINIK_META_COG, MINIK_FACT_CHECK, MINIK_GPU_MONITOR, MINIK_VERIFY | 0 | Optional review and telemetry features |
 | MINIK_URGENCY, MINIK_TURN_CONTROL | 1 | Progressive compression and loop guard |
 | `MINIK_DEFAULT_BUDGET`, `MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S` | `1`, `30`, `120` | Default wall-clock budget enablement and classic/swarm seconds |
