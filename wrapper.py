@@ -845,7 +845,7 @@ class AgentSession:
         except BudgetExceededError:
             return partial_summary
         except Exception as exc:
-            return f"Synthesis fallback failed ({exc})."
+            return f"Synthesis fallback failed ({exc}).\n\n{partial_summary}"
 
     def _synthesis_timeout(self, limit: float) -> float:
         remaining = self._remaining_s()
@@ -970,7 +970,7 @@ class AgentSession:
         schemas = ALL_TOOL_SCHEMAS if turn.can_spawn else BASE_TOOL_SCHEMAS
         control = self.runtime.control
         response, elapsed = call_llm(
-            self.messages, schemas, self.cfg, max_tokens=max_tokens, timeout=control.limit(180),
+            self.messages, schemas, self.cfg, max_tokens=max_tokens, timeout=180,
             cancel_event=control.stop, deadline_ts=control.deadline,
         )
         self.usage_totals["llm_calls"] += 1

@@ -217,9 +217,9 @@ def call_llm(
     """Call OpenAI-compatible chat/completions with socket-closing cancel, hard deadline, and bounded retries; returns (json, elapsed_ms)."""
     control = _control(cancel_event, deadline_ts)
     if cfg.get("provider") in ("codex", "agy"):
-        from .models import askai_call
+        from .models import cli_call
 
-        return askai_call(cfg, messages, tools, control, control.limit(timeout))
+        return cli_call(cfg, messages, tools, control, timeout)
     headers, payload = _model_request(cfg, messages, tools, max_tokens, temperature)
     backoffs = (2.0, 4.0, 8.0, 15.0, 25.0, 35.0, 45.0)
     if max_attempts is not None:

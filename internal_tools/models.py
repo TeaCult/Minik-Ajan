@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -46,11 +47,10 @@ def model_catalog() -> dict[str, list[str]]:
     installed = _ollama_models()
     if installed:
         catalog["ollama"] = installed
-    if shutil.which("askai"):
-        if shutil.which("codex"):
-            catalog["codex"] = ["sol", "astra", "luna"]
-        if shutil.which("agy"):
-            catalog["agy"] = _agy_models() or ["helium", "neon"]
+    if shutil.which("codex"):
+        catalog["codex"] = ["sol", "astra", "luna"]
+    if shutil.which("agy"):
+        catalog["agy"] = _agy_models() or ["helium", "neon"]
     return catalog
 
 
@@ -82,8 +82,8 @@ def model_choice(value: str) -> dict[str, str]:
         raise ValueError("Invalid model ID.")
     if provider == "ollama":
         model = _select_ollama(model)
-    elif provider in ("codex", "agy") and not (shutil.which("askai") and shutil.which(provider)):
-        raise ValueError(f"Install askai and sign in to {provider} first.")
+    elif provider in ("codex", "agy") and not shutil.which(provider):
+        raise ValueError(f"Install and sign in to {provider} first.")
     cfg = resolve_llm_provider(provider, model or MODEL_DEFAULTS[provider])
     if provider not in ("ollama", "codex", "agy") and not cfg["api_key"]:
         raise ValueError(f"No credentials configured for {provider}.")
@@ -91,7 +91,7 @@ def model_choice(value: str) -> dict[str, str]:
 
 
 def _lean_prompt(messages: list[dict], tools: list[dict]) -> str:
-    """AskAI runs a fresh CLI session each time. Send only relevant dialogue and tool results."""
+    """Send only relevant dialogue and tool results to each fresh CLI session."""
     if not tools:
         return "\n".join(str(m.get("content") or "") for m in messages)
     names = []
@@ -119,31 +119,110 @@ def _lean_prompt(messages: list[dict], tools: list[dict]) -> str:
     return header + "\nTask: " + question + "\nRecent context:\n" + "\n".join(recent)[-12000:]
 
 
-def askai_call(cfg: dict, messages: list[dict], tools: list[dict], control: TurnControl,
-               timeout: float) -> tuple[dict, float]:
-    """Use AskAI's one-turn adapter and existing CLI sign-ins, with no workspace access."""
+# Match the lean one-shot profiles used by AskAI without launching its executable.
+_ALIASES = {
+    "agy": {"helium": "gemini-helium-medium", "neon": "gemini-4-neon-high"},
+    "codex": {"sol": "gpt-6.2-sol", "astra": "gpt-6.3-astra", "luna": "gpt-6-luna"},
+}
+_INSTRUCTIONS = (
+    "Answer the Minik-Ajan request directly and concisely. Follow its requested format. "
+    "Never run commands or use your own tools."
+)
+
+
+def _agy_command(root: Path, model: str, prompt: str, timeout: float) -> list[str]:
+    agent = root / ".agents" / "agents" / "minik-lean.md"
+    agent.parent.mkdir(parents=True)
+    agent.write_text(
+        "---\nname: minik-lean\ndescription: Answer focused questions\n"
+        "mainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n"
+        "tools: []\ncommandExecutionPolicy: off\n---\n" + _INSTRUCTIONS,
+        encoding="utf-8",
+    )
+    return [
+        "agy", "--print", prompt, "--agent", "minik-lean", "--model", model,
+        "--output-format", "stream-json", "--disable-slash-commands",
+        "--print-timeout", f"{max(1, int(timeout))}s",
+    ]
+
+
+def _codex_command(root: Path, model: str) -> list[str]:
+    instructions = root / "instructions.md"
+    instructions.write_text(_INSTRUCTIONS, encoding="utf-8")
+    args = [
+        "codex", "--no-daemon", "--ask-for-approval", "never", "exec",
+        "--ignore-user-config", "--ignore-rules", "--ephemeral", "--no-subagents",
+        "--json", "--sandbox", "read-only", "--skip-git-repo-check", "--model", model,
+        "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false",
+        "-c", "skills.bundled.enabled=false", "-c", 'web_search="disabled"',
+        "-c", "model_instructions_file=" + json.dumps(str(instructions)),
+    ]
+    # These optional Codex features add context or expose tools outside the Minik-Ajan loop.
+    disabled = (
+        "shell_tool", "shell_snapshot", "apps", "plugins", "hooks", "view_image",
+        "multi_agent", "multi_agent_v2", "browser_use", "computer_use", "image_generation",
+        "skill_search", "skill_mcp_dependency_install", "memories", "sleep_tool",
+        "default_mode_request_user_input", "tool_call_mcp_elicitation", "auth_elicitation",
+        "request_permissions_tool", "goals",
+    )
+    for feature in disabled:
+        args.extend(["--disable", feature])
+    return args + ["-"]
+
+
+def _cli_response(provider: str, stdout: str) -> dict:
+    """Use terminal results and usage events, never intermediate reasoning or logs."""
+    text, usage = "", {}
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if provider == "agy" and event.get("event") == "result":
+            result = event["result"]
+            if result.get("status") == "SUCCESS":
+                text = result.get("response", "")
+                usage = result.get("usage") or {}
+        elif provider == "codex" and event.get("type") == "item.completed" and event.get("item", {}).get("type") == "agent_message":
+            text = event["item"].get("text", "")
+        elif event.get("type") == "turn.completed":
+            usage = event.get("usage") or {}
+    if not text.strip():
+        raise RuntimeError(f"{provider} returned no final answer. Check the CLI login, model and quota.")
+    prompt_tokens = int(usage.get("input_tokens") or 0)
+    completion_tokens = int(usage.get("output_tokens") or 0)
+    return {
+        "choices": [{"message": {"content": text.strip()}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                  "total_tokens": int(usage.get("total_tokens") or prompt_tokens + completion_tokens)},
+    }
+
+
+def cli_call(cfg: dict, messages: list[dict], tools: list[dict], control: TurnControl,
+             timeout: float) -> tuple[dict, float]:
+    """Run a fresh, tool-free CLI with the user's existing sign-in and no project context."""
     start = time.perf_counter()
     provider = cfg["provider"]
+    model = _ALIASES[provider].get(cfg["model"], cfg["model"])
     prompt = _lean_prompt(messages, tools)
-    with tempfile.TemporaryDirectory(prefix="minik-askai-") as root:
-        config = Path(root) / "config.json"
-        config.write_text("{}")
-        args = [
-            "askai", "--config", str(config), "--" + provider, "--model", cfg["model"],
-            "--oneturn", "--no-web", "--no-files", "--verbose", "--timeout", str(max(1, int(timeout))),
-            "Respond to the Minik-Ajan request supplied via stdin. Follow its requested format.",
-        ]
+    with tempfile.TemporaryDirectory(prefix="minik-cli-") as folder:
+        root = Path(folder)
+        if provider == "agy":
+            args = _agy_command(root, model, prompt, timeout)
+            stdin = ""
+        else:
+            args = _codex_command(root, model)
+            stdin = prompt
         try:
-            result = control.run(args, cwd=root, timeout=timeout, input=prompt, capture_output=True, text=True)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"AskAI {provider} unavailable or timed out.") from exc
-    if result.returncode or not result.stdout.strip():
-        raise RuntimeError(f"AskAI {provider} failed. Check the CLI login, model ID and quota.")
-    usage = {}
-    for key, label in (("prompt_tokens", "input tokens"), ("completion_tokens", "output tokens")):
-        match = re.search(label + r"=(\d+)", result.stderr)
-        if match:
-            usage[key] = int(match[1])
-    usage["total_tokens"] = sum(usage.values())
-    response = {"choices": [{"message": {"content": result.stdout.strip()}}], "usage": usage}
-    return response, (time.perf_counter() - start) * 1000
+            result = control.run(args, cwd=root, timeout=timeout, input=stdin, capture_output=True, text=True)
+        except subprocess.TimeoutExpired as exc:
+            control.check()
+            raise RuntimeError(f"{provider} exceeded its {timeout:g}s call timeout.") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Could not start {provider}. Check that the CLI is on PATH.") from exc
+    if result.returncode:
+        control.check()
+        raise RuntimeError(f"{provider} exited with code {result.returncode}. Check the CLI login, model and quota.")
+    return _cli_response(provider, result.stdout), (time.perf_counter() - start) * 1000

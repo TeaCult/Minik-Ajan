@@ -643,7 +643,7 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
             restored.send("/model worker inherit")
             self.assertEqual(self.session().worker_model, "")
 
-    def test_ollama_without_key_and_askai_one_shot(self):
+    def test_ollama_without_key_and_direct_cli_profiles(self):
         from internal_tools import llm
 
         cfg = tools.resolve_llm_provider("ollama", "qwen3:4b")
@@ -651,17 +651,50 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
         self.assertNotIn("Authorization", headers)
         self.assertEqual(payload["model"], "qwen3:4b")
         self.assertEqual(payload["tool_choice"], "auto")
-        result = subprocess.CompletedProcess([], 0, "ready", "input tokens=123 | output tokens=9")
         messages = [{"role": "system", "content": "unrelated fixed context"}, {"role": "user", "content": "check"}]
-        with patch.object(tools.TurnControl, "run", return_value=result) as run:
-            response, _ = llm.call_llm(messages, wrapper.BASE_TOOL_SCHEMAS, tools.resolve_llm_provider("agy", "helium"))
-        self.assertEqual(response["usage"]["total_tokens"], 132)
-        self.assertEqual(response["choices"][0]["message"]["content"], "ready")
-        self.assertIn("--oneturn", run.call_args.args[0])
-        self.assertIn("--no-files", run.call_args.args[0])
-        self.assertIn("--no-web", run.call_args.args[0])
-        self.assertNotIn("unrelated fixed context", run.call_args.kwargs["input"])
-        self.assertNotIn("check", run.call_args.args[0])
+        usage = {"input_tokens": 123, "output_tokens": 9}
+        responses = {
+            "agy": [{"event": "result", "result": {"status": "SUCCESS", "response": "ready", "usage": usage}}],
+            "codex": [{"type": "item.completed", "item": {"type": "agent_message", "text": "ready"}},
+                      {"type": "turn.completed", "usage": usage}],
+        }
+        for provider, events in responses.items():
+            with self.subTest(provider=provider):
+                stdout = "\n".join(json.dumps(event) for event in events)
+                result = subprocess.CompletedProcess([], 0, stdout, "")
+                with patch.object(tools.TurnControl, "run", return_value=result) as run:
+                    response, _ = llm.call_llm(messages, wrapper.BASE_TOOL_SCHEMAS, tools.resolve_llm_provider(provider))
+                self.assertEqual(response["usage"]["total_tokens"], 132)
+                self.assertEqual(response["choices"][0]["message"]["content"], "ready")
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[0], provider)
+                self.assertNotIn("unrelated fixed context", " ".join(argv) + run.call_args.kwargs["input"])
+                if provider == "agy":
+                    self.assertIn("--disable-slash-commands", argv)
+                    self.assertIn("minik-lean", argv)
+                else:
+                    self.assertIn("--ephemeral", argv)
+                    self.assertIn("--ignore-user-config", argv)
+                    self.assertIn("check", run.call_args.kwargs["input"])
+
+    def test_cli_budget_cutoff_reserves_time_for_synthesis(self):
+        session = self.session(execution_mode="folder", budget_override_s=5)
+        session.cfg = tools.resolve_llm_provider("agy", "helium")
+        response = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "final summary"}})
+        deadlines = []
+
+        def process(control, args, **kwargs):
+            deadlines.append(control.deadline)
+            if len(deadlines) == 1:
+                control.deadline = time.perf_counter() - 1
+                raise subprocess.TimeoutExpired(args, 1)
+            return subprocess.CompletedProcess(args, 0, response, "")
+
+        with patch.object(tools.TurnControl, "run", autospec=True, side_effect=process):
+            result = session.send("inspect")
+        self.assertEqual(result["status"], "budget_reached")
+        self.assertIn("final summary", result["summary"])
+        self.assertAlmostEqual(deadlines[1] - deadlines[0], 0.75, places=4)
 
     def test_model_retry_and_cancellation(self):
         from internal_tools import llm

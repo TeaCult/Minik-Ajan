@@ -120,7 +120,7 @@ Use the **Main model** and **Worker model** menus or type \`/model\` to list cho
 
 - \`/model ollama qwen3:4b\` selects an installed Ollama model. Use a model that supports tool calls. Set \`OLLAMA_URL\` for a different Ollama server.
 - \`/model deepinfra deepseek-ai/DeepSeek-V4.1-Flash\` selects a cloud model. DeepSeek and OpenRouter also accept explicit model IDs.
-- \`/model codex sol\` or \`/model agy helium\` uses the local AskAI executable with the corresponding signed-in CLI. Install AskAI and the chosen CLI on the server's PATH. These one-shot calls receive the current task, a compact tool list and recent context. Minik-Ajan runs requested tools under the chat's permissions. Subscription limits still apply.
+- \`/model codex sol\` or \`/model agy helium\` runs the corresponding signed-in CLI directly. Install the chosen CLI on the server's PATH. These one-shot calls receive the current task, a compact tool list and recent context. Minik-Ajan runs requested tools under the chat's permissions. Subscription limits still apply.
 - \`/model worker agy helium\` gives workers a separate model. Use \`/model worker inherit\` to follow the main selection and \`/model default\` to restore the configured main model. Set models between turns.
 
 ## Session Controls
