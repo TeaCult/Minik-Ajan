@@ -446,11 +446,14 @@ class AgentSession:
             self.runtime.skills.refresh()
         self.usage_totals["redactions_count"] = self.runtime.redactions_count
         cur_ctx_tokens = _messages_char_len(self.messages) // 4
+        workspace = self.workspace_dir
+        if workspace.is_relative_to(_HERE):
+            workspace = workspace.relative_to(_HERE)
         state = {
             "id": self.session_id,
             "user_id": self.user_id,
             "title": self.title,
-            "workspace_dir": str(self.workspace_dir),
+            "workspace_dir": str(workspace),
             "context_limit_tokens": self.context_limit_tokens,
             "context_est_tokens": cur_ctx_tokens,
             "max_steps": self.max_steps,

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/hero-banner.svg" alt="Minik-Ajan v3.1 — Modular Autonomous Agent Engine" width="100%" />
+  <img src="screenshots/minik-ajan-hero-banner.webp" alt="Minik-Ajan v3.5 — Autonomous Agent Engine with 6th-Sense Meta-Cognition, Urgency-Criticality First and Swarm Research" width="100%" />
 </p>
 
 <p align="center">
@@ -12,18 +12,18 @@
 </p>
 
 <p align="center">
-  <b>A personal research prototype for experimenting with coding agents, model routing and parallel research.</b><br/>
-  Pick a main model and a separate worker model for each chat. Run cloud APIs, local Ollama or the signed-in Codex and AGY CLIs.<br/>
-  Inspect tool calls, change review settings during a run and branch a conversation from an earlier message.
+  <b>A minimalistic agentic loop experimentation with its tools and some showcase innovative features around it. </b><br/>
+  Works with cloud APIs, local Ollama or the signed-in Codex and AGY CLIs.<br/>
+  Gives the intuition about how things work without reading thousands of lines of code being easy and cheap to experiment on.
 </p>
 
 <p align="center">
   <a href="#why-minik-ajan">Why Minik-Ajan</a> •
   <a href="#engine-architecture">Architecture</a> •
-  <a href="#6th-sense-meta-cognition--urgency-criticality-first">6th-Sense &amp; Urgency</a> •
+  <a href="#6th-sense-meta-cognition--urgency-criticality-first">6th-Sense & Urgency</a> •
   <a href="#model-selection">Models</a> •
   <a href="#session-controls">Control Switches</a> •
-  <a href="#gpu-vram-governor-live-steering--search">GPU &amp; Search</a> •
+  <a href="#gpu-vram-governor-live-steering--search">GPU & Search</a> •
   <a href="#see-it-in-action">Showcase</a> •
   <a href="#benchmarks">Benchmarks</a> •
   <a href="#quick-start">Quick Start</a> •
@@ -34,166 +34,81 @@
 
 ## Why Minik-Ajan?
 
-Minik-Ajan starts with one agent, one workspace and one tool loop. Read the turn sequence in [wrapper.py](wrapper.py), then follow the model client and tool handlers in [internal_tools](internal_tools) and [simple_robust_tools.py](simple_robust_tools.py). The Web UI and advanced features load on demand.
+I needed a minimalistic agentic platform which is easy to read, understand and experiment on.  It's also like a showcase of my ideas and recent takes on what can be done with agentic loops. Safety is provided with some permission settings and docker container isolation. 
 
-- **Inspectable control plane:** Read every loop guard, meta-cognitive check, budget gate, and compaction rule top-to-bottom without hunting across abstraction layers.
-- **Engine-level reliability:** Hard Python failed-tool and cycle loop breakers, fetch URL provenance checks, socket-closing cancellation, and a local `<90%` VRAM governor protect both cloud runs and consumer GPUs.
-- **Mixed-model experiments:** Keep a coordinator on DeepSeek Flash and delegate research to AGY, Codex or a local Ollama model. The model choices persist per chat.
-- **Reproducible conversations:** Expand each worker’s activity, copy the full transcript and branch from an edited message. The new chat starts with a fresh workspace.
 
 ---
 
-## Engine Architecture
+## Experimental Innovative Features
 
-```mermaid
-flowchart LR
-    subgraph UI["Interfaces & Live Control"]
-        WEB["Web Control Center<br/>server.py · SSE · /stop · _inbox"]
-        CLI["Interactive REPL<br/>orchestrator.py · TTY"]
-    end
 
-    subgraph CORE["AgentSession Control Plane (wrapper.py)"]
-        LOOP["ReAct Execution Loop<br/>+ Mid-Flight _inbox Drain"]
-        MC["6th-Sense Meta-Cog<br/>Progress Critic"]
-        UG["Urgency & Budget<br/>45% / 20% / 0% Gates"]
-        FC["Fact-Check Guard<br/>Fetch URL Guard"]
-        TC["Turn Control<br/>Loop Breaker + Intent"]
-        SW["Swarm Fan-Out<br/>ThreadPoolExecutor"]
-        LOOP --- MC
-        LOOP --- UG
-        LOOP --- FC
-        LOOP --- TC
-        LOOP --- SW
-    end
 
-    subgraph SYS["Resource & Execution Layer (simple_robust_tools.py)"]
-        GOV["GPU VRAM Governor<br/>Under 90% Cap · Cloud No-op"]
-        HTTP["Cancelable HTTP<br/>Socket-Closing http.client"]
-        RT["ToolRuntime<br/>Docker Container | Folder"]
-        SRCH["3-Way Search Rotation<br/>Serper · Brave · DDG (.netrc)"]
-    end
+| Feature                             | Description                                                                                                                                                                                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **6th-Sense Meta-Cognition:**       | A JEV like System One utilization of current working model with the idea that malicious outside influence on the model can deviate its output from normal and may trigger a warning by the same model, folding the idea that "a model cannot reliably check itself" on itself. |
+| **Urgency and Criticality check :** | Prioritizes critical facts, tightens output limits and directs tool usage being aware of wall clock time constraints.                                                                                                                                                          |
+| **GPU-aware scheduling:**           | Protects against local model GPU crashes and reduces concurrent calls due to time constraints speeding up things when needed.                                                                                                                                                  |
 
-    WEB --> LOOP
-    CLI --> LOOP
-    SW --> GOV
-    LOOP --> HTTP
-    LOOP --> RT
-    RT --> SRCH
-```
+
 
 ---
 
-## 6th-Sense Meta-Cognition & Urgency-Criticality First
+### Old innovations ~ today's Standards :
 
-Minik-Ajan v3.1 separates **process-health sensing**, **criticality prioritization**, and **wall-clock deadlines** into independent mechanical subsystems instead of conflating them into a single prompt instruction.
-
-### 1. 6th-Sense Meta-Cognition (`/meta-cog on|off`)
-
-**The 6th-Sense Pattern:** Autonomous agents operating over untrusted web pages, shell outputs, and multi-agent fan-outs can drift, hallucinate, or absorb malicious external effects (prompt injection, poisoned tool payloads, or unexpected environment manipulation) while their main reasoning loop appears normal. Rather than paying for heavy verification on every turn, **6th-Sense Meta-Cognition** acts as a fast proprioceptive anomaly check: whenever the trajectory smells wrong—internal failure or suspicious outside influence—it becomes the trigger layer to steer, abort, or escalate to heavier inspection (routing audits to a larger `CRITIC_MODEL`, or triggering deeper deterministic/DSL-style and LLM-based verification).
-
-**How the progress critic works** ([review.py](internal_tools/review.py))
-
-- **Progress critic:** Reviews recent tool results in a separate model call every two steps and after sub-agent fan-outs.
-- **Model selection:** The critic uses the current chat model by default. Set `CRITIC_MODEL` to choose another model on the same provider.
-- **Structured verdict:** The critic returns JSON with `health` (`ok`, `warn` or `abort`), `issue` and `steer`. For local Ollama, it first tries `/api/chat` with `think: false` and JSON output.
-- **Mid-flight intervention & deterministic companions:** Injects a concise `steer` correction on `warn` and halts fatal grounding collapse or failure loops on `abort`, pairing with 0ms mechanical checks (`/fact-check` URL provenance, `_ToolLoopGuard`, and `REDACT_SECRETS`) and providing a clean extension seam for automated larger-model or DSL-rule escalation hooks on anomaly.
-
-### 2. Urgency-Criticality First (`/urgency on|off`) & Wall-Clock Budget (`/budget <sec|auto|off>`)
-
-`/urgency` controls *how* the engine prioritizes and compresses work; `/budget` controls *whether* a hard wall-clock timer is enforced.
-
-| Mode Combination | Runtime Behavior |
-| :--- | :--- |
-| `/urgency on` + `/budget <sec\|auto>` | Injects the critical-facts-first policy and activates three progressive gates as remaining time drops: **Gate 1 (`<=45%`)** tightens reasoning and caps output to `2,560` tokens; **Gate 2 (`<=20%`)** asks the model to stop new searches/workers and caps output to `2,048` tokens; **Gate 3 (`<=15%`)** reserves time for final synthesis. Local Ollama uses think: false. The fallback makes one API attempt. |
-| `/urgency on` + `/budget off` | Keeps the critical-facts-first system policy active and caps per-step generation to `2,560` tokens without enforcing a hard clock timeout. |
-| `/urgency off` + `/budget <sec\|auto>` | Disables early `45%` / `20%` compression nudges while retaining the synthesis reserve and wall-clock deadline. |
-| `/urgency off` + `/budget off` | Fully unconstrained wall-clock execution; **Stop** (`/stop`) and the `<90%` local VRAM ceiling always remain active. |
-
-The final 15% of a timed turn is reserved for synthesis. Tools, model calls, retries, verification and subagents share the turn deadline. At expiry the agent returns available evidence without starting another model call.
-
-> **Why socket-closing HTTP matters:** Abandoning a blocked `requests.post` thread leaves the underlying TCP socket open, causing local Ollama servers to keep burning GPU slots on dead calls. Minik-Ajan routes cancelable LLM calls through a custom `http.client` transport (`_post_json_cancelable`) that closes the raw socket within ~200ms on Stop or deadline expiry so Ollama immediately logs `cancel task` and frees all GPU slots.
-
----
-
-## Model selection
-
-Use the **Main model** and **Worker model** menus or type \`/model\` to list choices. Each chat saves both selections. Type a slash command or skill prefix, use the arrow keys to select a suggestion, and press Tab to complete it. Escape closes the list.
-
-- \`/model ollama qwen3:4b\` selects an installed Ollama model. Use a model that supports tool calls. Set \`OLLAMA_URL\` for a different Ollama server.
-- \`/model deepinfra deepseek-ai/DeepSeek-V4.1-Flash\` selects a cloud model. DeepSeek and OpenRouter also accept explicit model IDs.
-- \`/model codex sol\` or \`/model agy helium\` runs the corresponding signed-in CLI directly. Install the chosen CLI on the server's PATH. These one-shot calls receive the current task, a compact tool list and recent context. Minik-Ajan runs requested tools under the chat's permissions. Subscription limits still apply.
-- \`/model worker agy helium\` gives workers a separate model. Use \`/model worker inherit\` to follow the main selection and \`/model default\` to restore the configured main model. Set models between turns.
-
-Codex and AGY run directly in temporary directories with their existing sign-ins. Codex uses an ephemeral session with optional tools and bundled skills disabled. AGY uses a minimal agent profile with no tools. Minik-Ajan sends the current task and a bounded slice of recent context, then handles tool requests through its own permission checks. These integrations require the corresponding CLI on PATH.
-
-## Session Controls
-
-A turn starts with a user message. Each step is a model call that can request several tools or launch a batch of workers. The parent step limit and elapsed time limit are independent. Set them between turns with \`/steps 500\` and \`/budget 5m\`, or disable either with \`off\`. Parallel workers usually get 8 steps each, sequential workers 12, with a maximum of 20. They share the parent deadline and can have shorter deadlines.
-
-
-Set controls in the Web UI sidebar, via `/` commands, or at startup via environment variables:
-
-| Switch | Values | Default Env Var | Responsibility |
-| :--- | :--- | :--- | :--- |
-| /gpu | on or off | MINIK_GPU_MONITOR=0 | Monitor local GPU memory and adapt worker and context limits. |
-| /verify | on or off | MINIK_VERIFY=0 | Request an additional model audit after tool use. Python syntax checks still run on explicit completion. |
-| `/meta-cog` | `on \| off` | `MINIK_META_COG=0` | Progress critic (`ok \| warn \| abort` + mid-flight `steer`). |
-| `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=0` | Checks proposed web_fetch_txt URLs against known sources when available, with RSS and prefix exceptions + pins `SKILLS/fact-check/SKILL.md`. |
-| `/urgency` | `on \| off` | `MINIK_URGENCY=1` | Critical-info-first ordering, `2,560`-token cap, and `45% / 20% / 0%` compression gates when paired with `/budget`. |
-| `/budget` | `<sec> \| auto \| off` | `MINIK_DEFAULT_BUDGET=1` (`30s` / `120s`) | Independent wall-clock deadline (`MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S`) enforced down to HTTP socket cancellation. |
-| `/swarm-research` | `on \| auto \| off` | `MINIK_SWARM_MODE=off` | Parallel `ThreadPoolExecutor` sub-agent fan-out (`auto` activates when 2+ sub-agents run; `on` pins `SKILLS/swarm-research/SKILL.md`). |
-| `/turn-control` | `on \| off` | `MINIK_TURN_CONTROL=1` | Hard Python failed-tool & identical-cycle loop breaker (`_ToolLoopGuard`) + mandatory `🔵 <what> in order to <why>` narration. |
+| Models and agents          | **Model selection and delegation**           | Choose separate main and worker models for each chat. Use the Codex or AGY CLI, local Ollama models or cloud APIs.                                                                                        |
+| -------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Models and agents          | **Swarm fan-out**                            | Run consecutive read-only subagent requests in parallel and return their findings to the main agent.                                                                                                      |
+| Models and agents          | **Role-based teamwork**                      | Run a researcher, builder and reviewer in sequence with `/teamwork`. The researcher and reviewer are read-only. The builder can modify files in edit mode.                                                |
+| Run controls               | **Time budget**                              | Share a wall-clock deadline across the agent and workers. Reserve the final 15% for synthesis and return the evidence collected so far if time expires.                                                   |
+| Run controls               | **Independent step limit**                   | `/steps 10` pauses the agent after ten model calls, even if time remains. Reply `continue` to resume.                                                                                                     |
+| Run controls               | **Loop detection**                           | Block repeated failed calls and stop the turn when identical tool batches recur or failures accumulate.                                                                                                   |
+| Run controls               | **Live steering**                            | Send instructions during a run. The agent and active workers receive them before their next model step.                                                                                                   |
+| Run controls               | **Cancellation**                             | Stop the main agent and its workers. For HTTP model calls, the harness closes active connections to interrupt generation.                                                                                 |
+| Research and verification  | **Search rotation**                          | Rotate among available search providers, temporarily skip failing providers and fall back to Google News RSS.                                                                                             |
+| Research and verification  | **Fact-checking**                            | Check proposed fetch URLs against known sources and load a playbook for comparing individual claims with evidence.                                                                                        |
+| Research and verification  | **Verification**                             | Compare the proposed answer with the original task and recent tool activity. The reviewer can send the agent back to address a missing requirement.                                                       |
+| Coding                     | **Grounded coding**                          | Locate code with `find_files` or `grep_search`. For files over 150 lines, outline symbols before reading targeted ranges. Make a minimal edit, inspect the diff, run relevant checks and report failures. |
+| Coding                     | **Targeted code reading**                    | Use `file_outline` to find line numbers for Python symbols and Markdown headings, then `read_range` to inspect the relevant sections.                                                                     |
+| Coding                     | **Stale-file protection**                    | Compare the file’s current hash with the one recorded at the last read. Require a fresh read if the contents changed.                                                                                     |
+| Coding                     | **Precise editing**                          | Reject missing or ambiguous text matches by default and return a diff of successful edits.                                                                                                                |
+| Workspaces and permissions | **Workspace selection**                      | Start with a fresh workspace or choose an approved project. Switch between Docker and Folder mode.                                                                                                        |
+| Workspaces and permissions | **Permission controls**                      | Choose automatic execution, approval for commands or approval for every edit and command. Set filesystem access separately.                                                                               |
+| Workspaces and permissions | **Plan and edit modes**                      | Use `/plan` for read-only investigation, then `/edit` to let the agent implement the plan.                                                                                                                |
+| Conversations and memory   | **Chat branching**                           | Edit an earlier prompt or reply and continue in a new chat with a fresh workspace. The original conversation stays available.                                                                             |
+| Conversations and memory   | **Fresh conversation in the same workspace** | Use `/new` to clear the active conversation context while keeping project files and session settings.                                                                                                     |
+| Conversations and memory   | **Context compaction**                       | Condense older history while preserving the original task, system instructions, pinned skills and recent messages.                                                                                        |
+| Conversations and memory   | **Persistent memory**                        | Save preferences across chats with `/remember`, edit `MEMORY.md` in the GUI or remove entries with `/forget`.                                                                                             |
+| Conversations and memory   | **Learn a skill**                            | Use `/learn <name>` to turn recent conversation and optional notes into a reusable `SKILL.md`, then invoke it with `/<name>`.                                                                             |
+| Interfaces and automation  | **Web UI and terminal**                      | Use the same slash commands in both interfaces, with command and skill autocomplete in the browser.                                                                                                       |
+| Interfaces and automation  | **Run inspector**                            | Expand **Activity** to inspect each worker’s model, tool calls and outputs. View modified files, Git diffs and pinned skills in the inspector.                                                            |
+| Interfaces and automation  | **Resumable live feed**                      | After a browser disconnect, resume streaming from the last received event.                                                                                                                                |
+| Interfaces and automation  | **Export**                                   | Copy or save the full conversation, or use `/pack` to generate a `REPORT.md` and downloadable workspace ZIP.                                                                                              |
+| Interfaces and automation  | **Scriptable CLI**                           | Use `--task` and `--once` to run a single prompt from a script. Use `--session-id` to resume an existing session.                                                                                         |
+| Reliability and privacy    | **Tool-call fallback**                       | Convert a tool request emitted as JSON text into a structured tool call.                                                                                                                                  |
+| Reliability and privacy    | **Automatic retries**                        | Retry model requests after rate limits and selected server errors, with increasing delays bounded by the turn deadline.                                                                                   |
+| Reliability and privacy    | **Secret redaction**                         | Mask recognized credential patterns in tool output and count redactions.                                                                                                                                  |
 
 ---
 
-## GPU VRAM Governor, Live Steering & Search
 
-### Local GPU VRAM Governor (`<90%` Safety Ceiling)
-
-When pointed at a localhost or LAN endpoint (`127.0.0.1`, `localhost`, RFC1918), `_LocalResourceGovernor` polls AMD sysfs (`mem_info_vram_used` / `mem_info_vram_total`), `nvidia-smi`, Ollama `/api/ps`, and rolling generation `tok/s`:
-
-- **Automatic worker gating:** Scales down concurrent `ThreadPoolExecutor` fan-out workers as VRAM approaches `85%` and caps concurrency at `1` above `90%` so local multi-agent swarms do not trigger OOM or GTT spill crashes.
-- **Adaptive pressure relief:** Automatically tightens working-memory compaction thresholds and per-step output caps under high VRAM pressure or throughput degradation.
-- **Cloud auto-noop:** Immediately bypasses all GPU polling when talking to remote cloud endpoints.
-
-### Live Interactive Control Center (`server.py`)
-
-- **Markdown replies:** Assistant and team messages support headings, tables, lists, links and copyable code blocks. The browser shows raw HTML and image descriptions as text. Saved messages keep the original Markdown.
-- **Lock-free Stop (`/stop`):** Clicking **Stop** or calling `POST /api/sessions/<id>/stop` interrupts active LLM calls, sub-agents, and tool batches without waiting for the session mutex.
-- **Mid-flight `_inbox` steering:** Messages sent while an agent or swarm is actively running slip straight into `_inbox`, are drained before the next LLM step, and propagate down into active sub-agents.
-- **Activity:** Expand a turn, then a worker, then a tool call. **Output: Full** shows the saved output. Scrolling up pauses automatic scrolling until the turn finishes.
-- **Edit:** Branch from a user message or assistant reply. The new chat has a fresh workspace and the visible dialogue up to the edit. The original chat remains available.
-- **Copy and save:** Copy a single message or tool result, or use **Copy chat** and **Save chat** for the entire recorded timeline, including collapsed activity and older events. The download is a UTF-8 text file. Status messages and review warnings place Copy alongside the text.
-- **Live Meta-Cog:** Toggle the progress critic during a run. It checks the next eligible step using the latest eight tool results.
-- **Mandatory intent narration:** Every turn announces `🔵 <what> in order to <why>` before executing tool calls (toggleable via `/turn-control`).
-
-### Resilient 3-Way `~/.netrc` Web Search Rotation
-
-To eliminate single-provider rate limits and hangs during parallel research swarms, `web_search` in `simple_robust_tools.py` runs:
-
-- **Global cross-worker throttle:** Coordinates all concurrent workers through a shared minimum interval (`MINIK_SEARCH_GLOBAL_INTERVAL_S`, default `0.5s`).
-- **3-way round-robin rotation:** Cycles across **Serper.dev**, **Brave Search**, and **DuckDuckGo Lite**, backed by 60-second per-provider circuit breakers (`MINIK_DDG_COOLDOWN_S`) and a locale-aware Google News RSS + stdlib XML RSS parser fallback.
-- **Zero-repo credentials:** Reads `api.search.brave.com` and `google.serper.dev` keys directly from `~/.netrc` (`chmod 600`), with resilient block parsing and outbound `BSA*` secret redaction (`REDACT_SECRETS=1`).
-
----
 
 ## See It in Action
 
-### Model selection and research in the Web UI
+
 
 The sidebar shows **AGY Gemini Neon Low** as the main model and **Codex Luna** as the worker model. The main agent handled this question with **12 tool calls and zero subagents**. The chat shows progress warnings, a Turkish Markdown reply and the controls for copying, editing and saving the conversation.
+
+
 
 <p align="center">
   <img src="screenshots/model_selection_research.jpg" alt="Model selectors, session controls and a Turkish research reply with 12 tool calls and no subagents" width="100%" />
 </p>
 
-### Budget and urgency in a research session
 
-With a **200-second budget**, the Gemini run above switched to final synthesis and returned a partial briefing in **185.9 seconds**. The local Ollama example below shows a different outcome. The first turn reached its **60-second budget**. After the user enabled urgency mode, the follow-up on `lfm3:latest` passed the goal check and finished in **38.77 seconds**.
 
-<p align="center">
-  <img src="screenshots/v31_budget_urgency_metacog_live.jpg" alt="Local Ollama session with a 60-second budget, urgency mode enabled and a follow-up completed in 38.77 seconds" width="92%" />
-</p>
+---
+
+
 
 ### Street Fighter II netplay demonstration (v3.0)
 
@@ -218,13 +133,13 @@ The Docker session used DeepSeek V4.1 Flash to build a browser lobby with solo p
 
 Measured on an unconstrained 4-worker parallel news cross-check swarm (`OLLAMA_NUM_PARALLEL=6`, `49,152` context, `q8_0` KV cache, 3-way `~/.netrc` search rotation):
 
-| Metric | Observed Result |
-| :--- | :--- |
-| **Workers & Status** | 4 parallel workers · `completed` |
-| **Total Wall Time & Tokens** | `374s` · `185.6K` total tokens (`48.2K` completion) · `$0.00` local cost |
-| **Peak GPU VRAM** | `6.85 GB / 17.16 GB` (`39.9%`, governed well below `90%` ceiling) |
-| **6th-Sense `/meta-cog`** | 2 progress checks (`1.47s`, `2.52s`, both `[OK]`) |
-| **`/fact-check` Guard** | Screens fetch URLs before tool execution. Final answer claims require a separate check. |
+| Metric                        | Observed Result                                                                           |
+|:----------------------------- |:----------------------------------------------------------------------------------------- |
+| **Workers & Status**          | 4 parallel workers · `completed`                                                          |
+| **Total Wall Time & Tokens**  | `374s` · `185.6K` total tokens (`48.2K` completion) · `$0.00` local cost                  |
+| **Peak GPU VRAM**             | `6.85 GB / 17.16 GB` (`39.9%`, governed well below `90%` ceiling)                         |
+| **6th-Sense `/meta-cog`**     | 2 progress checks (`1.47s`, `2.52s`, both `[OK]`)                                         |
+| **`/fact-check` Guard**       | Screens fetch URLs before tool execution. Final answer claims require a separate check.   |
 | **Socket Cancellation Check** | Stop / deadline hangup verified in `1.20s` (`Ollama cancel task` -> `all slots are idle`) |
 
 ---
@@ -235,11 +150,11 @@ Measured on an unconstrained 4-worker parallel news cross-check swarm (`OLLAMA_N
 
 On a 20-task fixed-model pure-harness evaluation (`deepseek-ai/DeepSeek-V4.1-Flash` via Harbor):
 
-| Harness | Passed | Exceptions | Total Tokens | Total Cost |
-| :--- | :---: | :---: | ---: | ---: |
-| **`minik-ajan-v3`** | **20 / 20** | **0** | 493,281 | **$0.02417** |
-| `terminus-2` | 20 / 20 | 0 | 459,876 | — |
-| `opencode` | 15 / 20 | 13 | 739,669 | — |
+| Harness             | Passed      | Exceptions | Total Tokens | Total Cost   |
+|:------------------- |:-----------:|:----------:| ------------:| ------------:|
+| **`minik-ajan-v3`** | **20 / 20** | **0**      | 493,281      | **$0.02417** |
+| `terminus-2`        | 20 / 20     | 0          | 459,876      | —            |
+| `opencode`          | 15 / 20     | 13         | 739,669      | —            |
 
 *(20 synthetic harness tasks evaluate architectural efficiency and reliability rather than full leaderboard standing; on a 5-task official Terminal-Bench 2.0 pilot, `minik-ajan-v3` passed `4/5` for `$0.045` total. Full per-task tables and the reproducible Harbor generator live in [`BENCHMARKS.md`](BENCHMARKS.md).)*
 
@@ -342,20 +257,20 @@ MINIK_PORT=8090 \
 
 ## Architecture
 
-| File | Responsibility |
-| :--- | :--- |
-| [wrapper.py](wrapper.py) | Session state, turn loop, tool batch execution, cancellation and budget handling |
-| [simple_robust_tools.py](simple_robust_tools.py) | Tool registry, permissions, workspace execution, file operations, search and skills |
-| [llm.py](internal_tools/llm.py) | OpenAI-compatible model client, cancellation, retries and Ollama synthesis |
-| [models.py](internal_tools/models.py) | Model discovery, selection and direct one-shot calls to Codex and AGY |
-| [turn.py](internal_tools/turn.py) | Tool call parsing, context compaction, loop detection, progress and syntax checks |
-| [commands.py](internal_tools/commands.py) | Slash commands, learning and packaging |
-| [swarm.py](internal_tools/swarm.py) | Optional workers, parallel dispatch and teamwork |
-| [review.py](internal_tools/review.py) | Optional URL grounding, progress critic and goal audit |
-| [resources.py](internal_tools/resources.py) | Optional GPU and Ollama telemetry |
-| [markdown.py](internal_tools/markdown.py) | Markdown parsing for Web UI events |
-| [orchestrator.py](orchestrator.py) | Interactive terminal |
-| [server.py](server.py) and [web/index.html](web/index.html) | HTTP, authentication, approvals, events and browser UI |
+| File                                                        | Responsibility                                                                      |
+|:----------------------------------------------------------- |:----------------------------------------------------------------------------------- |
+| [wrapper.py](wrapper.py)                                    | Session state, turn loop, tool batch execution, cancellation and budget handling    |
+| [simple_robust_tools.py](simple_robust_tools.py)            | Tool registry, permissions, workspace execution, file operations, search and skills |
+| [llm.py](internal_tools/llm.py)                             | OpenAI-compatible model client, cancellation, retries and Ollama synthesis          |
+| [models.py](internal_tools/models.py)                       | Model discovery, selection and direct one-shot calls to Codex and AGY               |
+| [turn.py](internal_tools/turn.py)                           | Tool call parsing, context compaction, loop detection, progress and syntax checks   |
+| [commands.py](internal_tools/commands.py)                   | Slash commands, learning and packaging                                              |
+| [swarm.py](internal_tools/swarm.py)                         | Optional workers, parallel dispatch and teamwork                                    |
+| [review.py](internal_tools/review.py)                       | Optional URL grounding, progress critic and goal audit                              |
+| [resources.py](internal_tools/resources.py)                 | Optional GPU and Ollama telemetry                                                   |
+| [markdown.py](internal_tools/markdown.py)                   | Markdown parsing for Web UI events                                                  |
+| [orchestrator.py](orchestrator.py)                          | Interactive terminal                                                                |
+| [server.py](server.py) and [web/index.html](web/index.html) | HTTP, authentication, approvals, events and browser UI                              |
 
 To follow a turn, start at `AgentSession.send` in [wrapper.py](wrapper.py), then read `_run_steps` and `_execute_tool_batch`. The tool registry in [simple_robust_tools.py](simple_robust_tools.py) connects the schemas shown to the model with their Python handlers.
 
@@ -374,74 +289,74 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 ## Reference
 
 <details>
-<summary><b>Unified Slash Commands (CLI &amp; Web UI)</b></summary>
+<summary><b>Unified Slash Commands (CLI & Web UI)</b></summary>
 
-| Command | Action |
-| :--- | :--- |
-| `/meta-cog [on\|off]` | Toggle the progress critic (`ok \| warn \| abort` + `steer`) |
-| `/fact-check [on\|off\|<claim>]` | Toggle the fetch URL guard and `fact-check` skill (or run a check immediately) |
-| `/urgency [on\|off]` | Toggle critical-info-first policy and `45% / 20% / 0%` compression gates |
-| `/model [provider model]` / `/model worker <provider> [model]` | List or select the main and worker models |
-| `/budget [<sec>\|auto\|off]` | Set wall-clock deadline (`30s` classic / `120s` swarm defaults, custom seconds/minutes, or `off`) |
-| `/swarm-research [on\|auto\|off]` | Control parallel `ThreadPoolExecutor` fan-out & `swarm-research` playbook |
-| `/turn-control [on\|off]` | Toggle hard failed-tool/cycle loop breaker & mandatory `🔵 <what> in order to <why>` narration |
-| `/stop` (`/cancel`, `/abort`) | Lock-free immediate stop interrupting active LLM sockets and sub-agents |
-| `/plan` / `/edit` | Mechanically block edits & shell (`plan`) or restore full execution (`edit`) |
-| `/docker` / `/folder` | Switch between isolated Docker container mode and Folder mode with Linux bubblewrap or explicit host access |
-| `/permissions [auto\|ask\|strict]` | Set live approval policy inherited by all spawned sub-agents |
-| /access [workspace\|ask\|host] | Set filesystem scope for the session and its workers |
-| `/teamwork <goal>` | Run coordinated `Researcher (read-only) -> Builder -> Reviewer (read-only)` pipeline |
-| `/compact` / `/limit <tokens>` | Manual compaction or live auto-compact context ceiling (`2,000`–`250,000` tokens) |
-| `/steps <number >= 3\|off>` / `/verify [on\|off]` | Set the parent turn step limit (default 25), disable it with off, or toggle final goal double-check |
-| /gpu [on\|off] | Toggle resource monitoring and GPU-based limits |
-| `/remember <note>` / `/memory` / `/forget <kw>` | Manage persistent per-user `MEMORY.md` across sessions |
-| `/learn <name> [notes]` / `/<skill>` | Distill session lessons into `SKILLS/<name>/SKILL.md` or pin any installed skill |
-| `/pack [zip_name]` | Write `REPORT.md` and zip clean workspace deliverables (excludes `.git` and secrets) |
-| `/status` / `/new` / `/help` | Inspect live runtime telemetry (switches, VRAM, `tok/s`, tokens, cost), reset thread, or show help |
+| Command                                                        | Action                                                                                                      |
+|:-------------------------------------------------------------- |:----------------------------------------------------------------------------------------------------------- |
+| `/meta-cog [on\|off]`                                          | Toggle the progress critic (`ok \| warn \| abort` + `steer`)                                                |
+| `/fact-check [on\|off\|<claim>]`                               | Toggle the fetch URL guard and `fact-check` skill (or run a check immediately)                              |
+| `/urgency [on\|off]`                                           | Toggle critical-info-first policy and `45% / 20% / 0%` compression gates                                    |
+| `/model [provider model]` / `/model worker <provider> [model]` | List or select the main and worker models                                                                   |
+| `/budget [<sec>\|auto\|off]`                                   | Set wall-clock deadline (`30s` classic / `120s` swarm defaults, custom seconds/minutes, or `off`)           |
+| `/swarm-research [on\|auto\|off]`                              | Control parallel `ThreadPoolExecutor` fan-out & `swarm-research` playbook                                   |
+| `/turn-control [on\|off]`                                      | Toggle hard failed-tool/cycle loop breaker & mandatory `🔵 <what> in order to <why>` narration              |
+| `/stop` (`/cancel`, `/abort`)                                  | Lock-free immediate stop interrupting active LLM sockets and sub-agents                                     |
+| `/plan` / `/edit`                                              | Mechanically block edits & shell (`plan`) or restore full execution (`edit`)                                |
+| `/docker` / `/folder`                                          | Switch between isolated Docker container mode and Folder mode with Linux bubblewrap or explicit host access |
+| `/permissions [auto\|ask\|strict]`                             | Set live approval policy inherited by all spawned sub-agents                                                |
+| /access [workspace\|ask\|host]                                 | Set filesystem scope for the session and its workers                                                        |
+| `/teamwork <goal>`                                             | Run coordinated `Researcher (read-only) -> Builder -> Reviewer (read-only)` pipeline                        |
+| `/compact` / `/limit <tokens>`                                 | Manual compaction or live auto-compact context ceiling (`2,000`–`250,000` tokens)                           |
+| `/steps <number >= 3\|off>` / `/verify [on\|off]`              | Set the parent turn step limit (default 25), disable it with off, or toggle final goal double-check         |
+| /gpu [on\|off]                                                 | Toggle resource monitoring and GPU-based limits                                                             |
+| `/remember <note>` / `/memory` / `/forget <kw>`                | Manage persistent per-user `MEMORY.md` across sessions                                                      |
+| `/learn <name> [notes]` / `/<skill>`                           | Distill session lessons into `SKILLS/<name>/SKILL.md` or pin any installed skill                            |
+| `/pack [zip_name]`                                             | Write `REPORT.md` and zip clean workspace deliverables (excludes `.git` and secrets)                        |
+| `/status` / `/new` / `/help`                                   | Inspect live runtime telemetry (switches, VRAM, `tok/s`, tokens, cost), reset thread, or show help          |
 
 </details>
 
 <details>
-<summary><b>CLI Flags, Server Endpoints &amp; Environment Variables</b></summary>
+<summary><b>CLI Flags, Server Endpoints & Environment Variables</b></summary>
 
 #### CLI Flags (`orchestrator.py` & `wrapper.py`)
 
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `--workspace <PATH>` | `AGENT_RUNS/<id>` | Target folder or Git repository. The wrapper defaults to AGENT_WORK_DIR or the current directory. |
-| `--mode <docker\|folder>` | `AGENT_EXEC_MODE` (`docker`) | Execution runtime |
-| `--agent-mode <edit\|plan>` | `edit` | Initial read/write or mechanical read-only mode |
-| `--permission <auto\|ask\|strict>` | `AGENT_PERMISSION_POLICY` (`auto`) | Tool approval policy inherited by sub-agents |
-| --access <workspace\|ask\|host> | workspace | Filesystem scope for new sessions. Resumes retain their setting unless overridden. |
-| `--provider <NAME>` / `--model <ID>` | Auto-detected | Override provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model |
-| --task <TEXT> | — | Run an initial prompt. |
-| `--max-steps <N>` | `MAX_STEPS` (`25`) | Maximum agent steps per turn |
-| --session-id <ID> | Generated | Session identifier. The orchestrator resumes under SESSIONS/. |
-| --once | Off | Orchestrator only. Exit after the initial task. |
-| --session-dir <PATH> | Unset | Wrapper only. Store or resume a session in the specified directory. |
-| --task-file <PATH> | Unset | Wrapper only. Read a prompt from a file. |
-| --json-out <PATH> | Unset | Wrapper only. Save the result as JSON. |
-| --keep-container | Off | Wrapper only. Keep the Docker container after the turn. |
+| Flag                                 | Default                            | Description                                                                                       |
+|:------------------------------------ |:---------------------------------- |:------------------------------------------------------------------------------------------------- |
+| `--workspace <PATH>`                 | `AGENT_RUNS/<id>`                  | Target folder or Git repository. The wrapper defaults to AGENT_WORK_DIR or the current directory. |
+| `--mode <docker\|folder>`            | `AGENT_EXEC_MODE` (`docker`)       | Execution runtime                                                                                 |
+| `--agent-mode <edit\|plan>`          | `edit`                             | Initial read/write or mechanical read-only mode                                                   |
+| `--permission <auto\|ask\|strict>`   | `AGENT_PERMISSION_POLICY` (`auto`) | Tool approval policy inherited by sub-agents                                                      |
+| --access <workspace\|ask\|host>      | workspace                          | Filesystem scope for new sessions. Resumes retain their setting unless overridden.                |
+| `--provider <NAME>` / `--model <ID>` | Auto-detected                      | Override provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model     |
+| --task <TEXT>                        | —                                  | Run an initial prompt.                                                                            |
+| `--max-steps <N>`                    | `MAX_STEPS` (`25`)                 | Maximum agent steps per turn                                                                      |
+| --session-id <ID>                    | Generated                          | Session identifier. The orchestrator resumes under SESSIONS/.                                     |
+| --once                               | Off                                | Orchestrator only. Exit after the initial task.                                                   |
+| --session-dir <PATH>                 | Unset                              | Wrapper only. Store or resume a session in the specified directory.                               |
+| --task-file <PATH>                   | Unset                              | Wrapper only. Read a prompt from a file.                                                          |
+| --json-out <PATH>                    | Unset                              | Wrapper only. Save the result as JSON.                                                            |
+| --keep-container                     | Off                                | Wrapper only. Keep the Docker container after the turn.                                           |
 
 #### Key Environment Variables
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `LLM_PROVIDER`, `MODEL_NAME` | Auto | Select provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model slug |
-| `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server for discovery and model calls |
-| `DEEPSEEK_URL`, `DEEPINFRA_URL`, `OPENROUTER_URL` | Provider defaults | Custom OpenAI-compatible base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`) |
-| `CRITIC_MODEL` | Current chat model | Optional model override for the progress critic on the same provider |
-| MINIK_META_COG, MINIK_FACT_CHECK, MINIK_GPU_MONITOR, MINIK_VERIFY | 0 | Optional review and telemetry features |
-| MINIK_URGENCY, MINIK_TURN_CONTROL | 1 | Progressive compression and loop guard |
-| `MINIK_DEFAULT_BUDGET`, `MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S` | `1`, `30`, `120` | Default wall-clock budget enablement and classic/swarm seconds |
-| `MINIK_SWARM_MODE`, `MINIK_MAX_PARALLEL_WORKERS` | off, 6 | Swarm trigger mode (`on \| auto \| off`) and hard worker cap (`1..12`) |
-| `MINIK_SEARCH_GLOBAL_INTERVAL_S`, `MINIK_DDG_MIN_INTERVAL_S`, `MINIK_DDG_COOLDOWN_S` | `0.5`, `2.0`, `60.0` | Cross-worker search throttle and DuckDuckGo rate/circuit-breaker tuning |
-| `ALLOW_FOLDER_FALLBACK` | `0` | Set to 1 to allow isolated Folder fallback when Docker is unavailable or fails to start. |
-| `AGENT_EXEC_MODE`, `MINIK_DOCKER_IMAGE`, `MINIK_DOCKER_MEM`, `MINIK_DOCKER_CPUS` | `docker`, `python:3.12-slim`, `2g`, `2` | Sandbox mode and container resource limits |
-| `REDACT_SECRETS`, `STRICT_READ_BEFORE_EDIT`, `AGENT_LANG` | `1`, `1`, `auto` | Outbound secret scrubbing, SHA-256 edit locks, and response language (`auto \| en \| tr`) |
-| `MINIK_HOST`, `MINIK_PORT` | `127.0.0.1`, `8080` | IPv4 bind address and port for `server.py` |
-| `MINIK_ALLOW_LAN` | `0` | Set to `1` to permit non-loopback binding |
-| `MINIK_ALLOWED_WORKSPACE_ROOTS` | Empty | Existing project directories available in the web UI |
+| Variable                                                                             | Default                                 | Purpose                                                                                          |
+|:------------------------------------------------------------------------------------ |:--------------------------------------- |:------------------------------------------------------------------------------------------------ |
+| `LLM_PROVIDER`, `MODEL_NAME`                                                         | Auto                                    | Select provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model slug |
+| `OLLAMA_URL`                                                                         | `http://127.0.0.1:11434`                | Ollama server for discovery and model calls                                                      |
+| `DEEPSEEK_URL`, `DEEPINFRA_URL`, `OPENROUTER_URL`                                    | Provider defaults                       | Custom OpenAI-compatible base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`)                |
+| `CRITIC_MODEL`                                                                       | Current chat model                      | Optional model override for the progress critic on the same provider                             |
+| MINIK_META_COG, MINIK_FACT_CHECK, MINIK_GPU_MONITOR, MINIK_VERIFY                    | 0                                       | Optional review and telemetry features                                                           |
+| MINIK_URGENCY, MINIK_TURN_CONTROL                                                    | 1                                       | Progressive compression and loop guard                                                           |
+| `MINIK_DEFAULT_BUDGET`, `MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S`             | `1`, `30`, `120`                        | Default wall-clock budget enablement and classic/swarm seconds                                   |
+| `MINIK_SWARM_MODE`, `MINIK_MAX_PARALLEL_WORKERS`                                     | off, 6                                  | Swarm trigger mode (`on \| auto \| off`) and hard worker cap (`1..12`)                           |
+| `MINIK_SEARCH_GLOBAL_INTERVAL_S`, `MINIK_DDG_MIN_INTERVAL_S`, `MINIK_DDG_COOLDOWN_S` | `0.5`, `2.0`, `60.0`                    | Cross-worker search throttle and DuckDuckGo rate/circuit-breaker tuning                          |
+| `ALLOW_FOLDER_FALLBACK`                                                              | `0`                                     | Set to 1 to allow isolated Folder fallback when Docker is unavailable or fails to start.         |
+| `AGENT_EXEC_MODE`, `MINIK_DOCKER_IMAGE`, `MINIK_DOCKER_MEM`, `MINIK_DOCKER_CPUS`     | `docker`, `python:3.12-slim`, `2g`, `2` | Sandbox mode and container resource limits                                                       |
+| `REDACT_SECRETS`, `STRICT_READ_BEFORE_EDIT`, `AGENT_LANG`                            | `1`, `1`, `auto`                        | Outbound secret scrubbing, SHA-256 edit locks, and response language (`auto \| en \| tr`)        |
+| `MINIK_HOST`, `MINIK_PORT`                                                           | `127.0.0.1`, `8080`                     | IPv4 bind address and port for `server.py`                                                       |
+| `MINIK_ALLOW_LAN`                                                                    | `0`                                     | Set to `1` to permit non-loopback binding                                                        |
+| `MINIK_ALLOWED_WORKSPACE_ROOTS`                                                      | Empty                                   | Existing project directories available in the web UI                                             |
 
 #### Web Server Endpoints (`server.py`)
 

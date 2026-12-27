@@ -239,7 +239,15 @@ def _session_state(username: str, sid: str, sdir: Path) -> tuple[dict[str, Any],
         raise PolicyError("Session state unavailable.") from exc
     if not isinstance(state, dict) or state.get("id", sid) != sid:
         raise PolicyError("Invalid session state.")
-    workspace = POLICY.workspace(username, sid, state.get("workspace_dir", ""))
+    saved = state.get("workspace_dir", "")
+    if isinstance(saved, str) and saved and not Path(saved).is_absolute():
+        # Only persisted paths can be relative. Client requests still go through
+        # the absolute-path policy, including ownership and symlink checks.
+        if ".." in Path(saved).parts or saved != str(Path(saved)):
+            raise PolicyError("Invalid saved workspace.")
+        saved = str(_HERE / saved)
+    workspace = POLICY.workspace(username, sid, saved)
+    state["workspace_dir"] = str(workspace)
     return state, workspace
 
 
@@ -310,7 +318,7 @@ def _create_session(username: str, payload: dict[str, Any], history: list[dict] 
     ck = _cache_key(username, sid)
     with _CACHE_LOCK:
         _SESSIONS[ck] = sess
-    return json.loads((sdir / "session_state.json").read_text(encoding="utf-8"))
+    return _session_state(username, sid, sdir)[0]
 
 
 def _list_sessions(username: str) -> list[dict[str, Any]]:

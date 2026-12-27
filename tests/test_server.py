@@ -33,9 +33,10 @@ class ServerPolicyTests(unittest.TestCase):
             "MINIK_ALLOW_LAN": "0", "MINIK_HOST": "127.0.0.1",
         }))
         self.enterContext(patch.multiple(
-            server, USERS_ROOT=self.users, SESSIONS_ROOT=self.users.parent,
+            server, _HERE=self.root, USERS_ROOT=self.users, SESSIONS_ROOT=self.users.parent,
             USERS_DB=self.db, RUNS_ROOT=self.runs, _SESSIONS={}, _WORKERS={}, _STOPPING=set(),
         ))
+        self.enterContext(patch("wrapper._HERE", self.root))
         self.enterContext(patch.object(server, "POLICY", server.WebPolicy.from_env()))
         self.enterContext(patch("wrapper.resolve_llm_provider", return_value={
             "url": "https://example.invalid", "provider": "test", "model": "demo", "api_key": "dummy",
@@ -133,6 +134,28 @@ class ServerPolicyTests(unittest.TestCase):
                     self.assertEqual(restored.workspace_dir, expected)
                     self.assertEqual(restored.runtime.execution_mode, mode)
                     self.assertEqual(self.request("GET", f"/api/sessions/{sid}")[0], 200)
+
+    def test_saved_workspace_follows_project_move(self):
+        self.register()
+        sid = self.create()["id"]
+        server._SESSIONS.pop(f"owner:{sid}").close()
+        chat = self.users / "owner" / "chats" / sid
+        state_path = chat / "session_state.json"
+        state = json.loads(state_path.read_text())
+        relative = Path("runs") / "owner" / sid
+        self.assertEqual(state["workspace_dir"], str(relative))
+
+        moved = self.root / "moved"
+        moved.mkdir()
+        self.runs.rename(moved / "runs")
+        with patch.multiple(server, _HERE=moved, RUNS_ROOT=moved / "runs"):
+            _, workspace = server._session_state("owner", sid, chat)
+            self.assertEqual(workspace, moved / relative)
+            for path in (f"../{relative}", f"runs/other/{sid}"):
+                state["workspace_dir"] = path
+                state_path.write_text(json.dumps(state))
+                with self.assertRaises(server.PolicyError):
+                    server._session_state("owner", sid, chat)
 
     def test_parallel_permissions_are_bound_to_request_ids(self):
         self.register()

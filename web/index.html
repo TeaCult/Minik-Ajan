@@ -8,15 +8,20 @@
 <style>
 :root {
   color-scheme: light dark;
-  --bg-l:#f7f8fa; --bg-d:#0d1015; --panel-l:#ffffff; --panel-d:#141921;
-  --card-l:#eef1f6; --card-d:#1c232e; --bd-l:#d8dee6; --bd-d:#2a3342;
-  --tx-l:#141923; --tx-d:#e6edf3; --mut-l:#5c6773; --mut-d:#8b949e;
-  --acc-l:#2563eb; --acc-d:#58a6ff; --ok-l:#16a34a; --ok-d:#3fb950; --warn-l:#d97706; --warn-d:#d29922;
+  --bg-l:#f1f6fb; --bg-d:#0c1626; --panel-l:#ffffff; --panel-d:#121f33;
+  --card-l:#e7f0fa; --card-d:#1a2d46; --bd-l:#c6d7e8; --bd-d:#304762;
+  --tx-l:#162e45; --tx-d:#edf5ff; --mut-l:#47627d; --mut-d:#a2bad2;
+  --acc-l:#0e4c92; --acc-d:#73c2fb; --ok-l:#146c62; --ok-d:#8adeca;
+  --warn-l:#945900; --warn-d:#ffcf84; --danger-l:#b22543; --danger-d:#ff99ac;
+  --ink-l:#fff; --ink-d:#0b203a;
+  --tint-l:#dceeff; --tint-d:#183653;
+  --danger:var(--danger-l); --ink:var(--ink-l); --tint:var(--tint-l);
   --bg:var(--bg-l); --panel:var(--panel-l); --card:var(--card-l); --bd:var(--bd-l);
   --tx:var(--tx-l); --mut:var(--mut-l); --acc:var(--acc-l); --ok:var(--ok-l); --warn:var(--warn-l);
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg:var(--bg-d); --panel:var(--panel-d); --card:var(--card-d); --bd:var(--bd-d);
+    --danger:var(--danger-d); --ink:var(--ink-d); --tint:var(--tint-d);
     --tx:var(--tx-d); --mut:var(--mut-d); --acc:var(--acc-d); --ok:var(--ok-d); --warn:var(--warn-d); }
 }
 @supports (color: light-dark(white, black)) {
@@ -25,52 +30,66 @@
     --card:light-dark(var(--card-l),var(--card-d)); --bd:light-dark(var(--bd-l),var(--bd-d));
     --tx:light-dark(var(--tx-l),var(--tx-d)); --mut:light-dark(var(--mut-l),var(--mut-d));
     --acc:light-dark(var(--acc-l),var(--acc-d)); --ok:light-dark(var(--ok-l),var(--ok-d)); --warn:light-dark(var(--warn-l),var(--warn-d));
-    scrollbar-color: var(--bd) transparent;
+    --danger:light-dark(var(--danger-l),var(--danger-d));
+    --ink:light-dark(var(--ink-l),var(--ink-d)); --tint:light-dark(var(--tint-l),var(--tint-d));
+    scrollbar-color:var(--bd) transparent;
   }
 }
 * { box-sizing:border-box; }
-body { margin:0; height:100dvh; display:grid; grid-template-columns:265px 1fr auto; background:var(--bg); color:var(--tx);
-  font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overflow:hidden; }
+body { margin:0; height:100dvh; display:grid; grid-template-rows:minmax(0,1fr); grid-template-columns:292px minmax(0,1fr) auto; background:var(--bg); color:var(--tx);
+  font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overflow:hidden; }
+:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+::selection { background:#95c8d8; color:#131e3a; }
+button:disabled, select:disabled { cursor:default; opacity:.65; }
+button, select, summary { touch-action:manipulation; }
+input::placeholder, textarea::placeholder { color:var(--mut); opacity:1; }
 .auth-overlay { position:fixed; inset:0; background:var(--bg); display:none; place-items:center; z-index:50; }
 .auth-overlay.show { display:grid; }
 .auth-card { width:min(360px,92vw); background:var(--panel); border:1px solid var(--bd); border-radius:14px; padding:22px; display:grid; gap:10px; }
 .auth-card h2 { margin:0 0 4px; font-size:18px; }
-.auth-card input, .sb-settings input, .sb-settings select { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:7px; background:var(--bg); color:var(--tx); font:inherit; font-size:12.5px; }
+.auth-card input, .sb-settings input, .sb-settings select { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:7px; background:var(--bg); color:var(--tx); font:inherit; font-size:12.5px; min-width:0; }
 .btn { padding:6px 10px; border:1px solid var(--bd); border-radius:7px; background:var(--card); color:var(--tx); cursor:pointer; font:inherit; font-size:12px; }
-.btn.primary { background:var(--acc); color:#fff; border-color:transparent; font-weight:600; }
-.btn.danger { background:#dc2626; color:#fff; border-color:transparent; font-weight:600; }
-.btn.active-pill { border-color:var(--acc); color:var(--acc); font-weight:600; }
-.btn:hover { filter:brightness(1.08); }
+.btn.primary { background:var(--acc); color:var(--ink); border-color:transparent; font-weight:600; }
+.btn.danger { background:#b22543; color:#fff; border-color:transparent; font-weight:600; }
+.btn.active-pill { background:var(--tint); border-color:var(--acc); color:var(--acc); font-weight:600; }
+.btn:hover:not(:disabled) { border-color:var(--acc); box-shadow:0 0 0 1px var(--acc); }
 aside.left { background:var(--panel); border-right:1px solid var(--bd); display:flex; flex-direction:column; min-height:0; }
-.brand { padding:10px 12px; border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.brand { padding:14px 16px; min-height:72px; border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.wordmark { font-weight:800; letter-spacing:-.6px; font-size:18px; }
+.wordmark span { color:var(--acc); }
 .user-tag { font-size:12px; color:var(--mut); display:flex; align-items:center; gap:6px; }
-.chat-list { flex:1; overflow-y:auto; padding:8px; display:flex; flex-direction:column; gap:4px; min-height:90px; }
-.chat-item { padding:7px 9px; border-radius:8px; cursor:pointer; border:1px solid transparent; display:flex; flex-direction:column; gap:3px; }
+.chat-list { flex:1; overflow-y:auto; padding:10px; display:flex; flex-direction:column; gap:5px; min-height:90px; }
+.chat-item { padding:9px 11px; border-radius:8px; cursor:pointer; border:1px solid transparent; display:flex; flex-direction:column; gap:3px; }
 .chat-item:hover { background:var(--card); }
-.chat-item.active { background:var(--card); border-color:var(--acc); }
+.chat-item.active { background:var(--tint); border-color:var(--bd); box-shadow:inset 3px 0 var(--acc); }
 .chat-row { display:flex; justify-content:space-between; align-items:center; gap:6px; }
-.chat-title { font-weight:600; font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-title { color:inherit; background:none; border:0; padding:0; font-family:inherit; text-align:left; cursor:pointer;
+  font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .del-btn { background:none; border:none; color:var(--mut); cursor:pointer; font-size:14px; padding:0 4px; }
-.del-btn:hover { color:#ef4444; }
+.del-btn:hover { color:var(--danger); }
 .pills { display:flex; gap:4px; flex-wrap:wrap; font-size:10.5px; color:var(--mut); align-items:center; }
 .pill { padding:1px 6px; border-radius:999px; background:var(--bg); border:1px solid var(--bd); font-size:10px; text-transform:uppercase; }
 .pill.docker { border-color:var(--acc); color:var(--acc); }
 .pill.plan { border-color:var(--warn); color:var(--warn); }
 .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); display:inline-block; margin-right:4px; }
-.sb-settings { border-top:1px solid var(--bd); padding:8px 10px 10px; background:var(--panel); overflow-y:auto; max-height:52dvh; }
-.sb-settings summary { cursor:pointer; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.05em; color:var(--mut); margin-bottom:6px; }
-.set-grid { display:grid; gap:7px; font-size:12px; }
-.set-row { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
-.set-label { font-size:10.5px; color:var(--mut); margin-bottom:2px; display:block; }
+.sb-settings { border-top:1px solid var(--bd); padding:12px 15px 16px; background:var(--panel); overflow-y:auto; max-height:64dvh; }
+.sb-settings summary { cursor:pointer; font-size:12px; font-weight:650; color:var(--tx); margin-bottom:12px; }
+.set-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; font-size:12px; }
+.set-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+.set-label { font-size:11.5px; color:var(--mut); margin-bottom:4px; display:block; }
 .ctx-bar { height:5px; border-radius:999px; background:var(--bg); border:1px solid var(--bd); overflow:hidden; margin-top:4px; }
 .ctx-fill { height:100%; background:var(--acc); width:0%; transition:width .25s; }
 main { display:flex; flex-direction:column; min-width:0; min-height:0; }
-header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12.5px; }
-.feed { flex:1; overflow-y:auto; overflow-anchor:none; padding:18px 24px; display:flex; flex-direction:column; gap:10px; max-width:1200px; width:100%; margin:0 auto; }
-.msg { padding:11px 15px; border-radius:12px; max-width:90%; white-space:pre-wrap; word-break:break-word; }
-.msg.user { align-self:flex-end; background:var(--acc); color:#fff; }
-.msg.user.steering { border:1px dashed rgba(255,255,255,.7); }
-.msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--bd); }
+header.slim { padding:12px 24px; min-height:64px; border-bottom:1px solid var(--bd); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12.5px; }
+.feed { flex:1; overflow-y:auto; overflow-anchor:none; padding:24px; display:flex; flex-direction:column; gap:12px; max-width:1080px; width:100%; margin:0 auto; }
+.msg { padding:12px 16px; border-radius:10px; max-width:92%; white-space:pre-wrap; word-break:break-word; }
+.msg.user { align-self:flex-end; background:var(--tint); color:var(--tx); border:1px solid var(--bd);
+  border-bottom-right-radius:3px; max-width:82%; }
+.msg.user.steering { border:1px dashed var(--acc); }
+.msg.assistant { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd);
+  border-radius:4px 12px 12px; padding:18px 21px 12px; }
+.msg.assistant.markdown { font-size:15px; }
+.msg.assistant.markdown > :first-child strong { color:var(--acc); }
 .markdown { white-space:normal; line-height:1.6; overflow-wrap:anywhere; }
 .markdown > :first-child { margin-top:0; }
 .markdown > :last-child { margin-bottom:0; }
@@ -91,48 +110,51 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .markdown hr { border:0; border-top:1px solid var(--bd); }
 .msg.slash, .msg.system { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--acc); font-size:12.5px; }
 .msg.team { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--ok); font-size:12.5px; }
-.msg.critic { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #a855f7; font-size:12px; }
+.msg.critic { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #5097a4; font-size:12px; }
 .msg.critic.warn { border-left-color:var(--warn); }
-.msg.critic.abort { border-left-color:#ef4444; }
+.msg.critic.abort { border-left-color:var(--danger); }
 .msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); font-weight:600; }
-.turn-tools { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:10px; padding:7px 11px; font-size:12px; }
-.turn-tools > summary { cursor:pointer; color:var(--mut); font-weight:600; user-select:none; }
+.turn-tools { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:8px; padding:9px 12px; font-size:12.5px; }
+.turn-tools > summary { cursor:pointer; color:var(--acc); font-weight:600; user-select:none; }
 .worker { border:1px solid var(--bd); border-radius:8px; padding:7px 10px; }
 .worker > summary { cursor:pointer; font-weight:600; color:var(--tx); overflow-wrap:anywhere; }
 .message-actions { display:flex; gap:6px; justify-content:flex-end; margin-top:6px; }
 .message-actions .btn, .chat-actions .btn { font-size:11px; padding:3px 8px; white-space:nowrap; }
 /* Keep status text and its action on one row, including in worker panels. */
-.msg:is(.slash, .system, .critic, .progress, .error) {
+.msg:is(.slash, .system, .critic, .progress, .error, .notice) {
   display:flex; align-items:center; gap:6px; padding:2px 7px;
-  border-radius:5px; font-size:12px; line-height:1.35; overflow-wrap:anywhere;
+  border-radius:5px; font-size:12px; line-height:1.4; overflow-wrap:anywhere;
 }
-.msg:is(.slash, .system, .critic, .progress, .error) .message-actions {
+.msg:is(.slash, .system, .critic, .progress, .error, .notice) .message-actions {
   flex:none; margin:0 0 0 auto;
 }
-.msg:is(.slash, .system, .critic, .progress, .error) .btn {
+.msg:is(.slash, .system, .critic, .progress, .error, .notice) .btn {
   padding:1px 5px; font-size:11px; line-height:1.3;
 }
-.msg.slash + .msg.slash, .msg.system + .msg.system { margin-top:-7px; }
+.msg.slash + .msg.slash, .msg.system + .msg.system, .msg.critic + .msg.critic { margin-top:-8px; }
 .chat-actions { display:flex; gap:6px; }
-header.slim { flex-wrap:wrap; }
-#slimStats { overflow:hidden; text-overflow:ellipsis; }
+.chat-heading { min-width:0; flex:1; }
+#activeTitle { display:block; font-size:15px; font-weight:650; }
+#slimStats { overflow:hidden; text-overflow:ellipsis; color:var(--mut); font-size:12px; }
+.chat-actions .btn { padding:6px 11px; font-size:12px; }
+#openSidebar, #closeSidebar, #closeDrawer { display:none; }
 #editDialog { width:min(680px,94vw); color:var(--tx); background:var(--panel); border:1px solid var(--bd); border-radius:12px; }
 #editDialog::backdrop { background:#0008; }
 #editText { width:100%; height:42vh; resize:vertical; padding:12px; font:inherit; background:var(--bg); color:var(--tx); border:1px solid var(--bd); }
 .turn-tools-body { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
-.working-bar { display:none; align-items:center; gap:8px; max-width:1200px; width:calc(100% - 48px); margin:0 auto 6px; padding:6px 12px; border-radius:8px; background:var(--card); font-size:12px; color:var(--mut); }
+.working-bar { display:none; align-items:center; gap:8px; max-width:1080px; width:calc(100% - 48px); margin:0 auto 6px; padding:6px 12px; border-radius:8px; background:var(--card); font-size:12px; color:var(--mut); }
 .working-bar.show { display:flex; }
-.msg.error { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #ef4444; font-size:12.5px; }
+.msg.error { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--danger); font-size:12.5px; }
 details.tool { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:8px; padding:6px 10px; font-size:12px; }
-details.tool summary { cursor:pointer; color:var(--mut); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+details.tool summary { cursor:pointer; color:var(--mut); overflow-wrap:anywhere; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
 details.tool pre { margin:8px 0 0; padding:8px; background:var(--bg); border-radius:6px; overflow-x:auto; font-size:11.5px; white-space:pre-wrap; max-height:460px; overflow-y:auto; }
 .trim-warn { display:inline-block; margin-top:5px; padding:2px 7px; border-radius:6px; border:1px solid var(--warn); color:var(--warn); font-size:11px; font-family:ui-monospace,monospace; }
-.perm-bar { margin:0 auto 8px; max-width:1200px; width:calc(100% - 48px); padding:10px 12px; border:1px solid var(--warn); background:var(--card); border-radius:10px; display:none; gap:8px; align-items:center; flex-wrap:wrap; }
+.perm-bar { margin:0 auto 8px; max-width:1080px; width:calc(100% - 48px); padding:10px 12px; border:1px solid var(--warn); background:var(--card); border-radius:10px; display:none; gap:8px; align-items:center; flex-wrap:wrap; }
 .perm-bar.show { display:flex; }
-.composer { border-top:1px solid var(--bd); background:var(--panel); padding:10px 20px 14px; }
-.composer-inner { max-width:1200px; margin:0 auto; display:flex; flex-direction:column; gap:7px; }
-.slash-bar { display:flex; gap:5px; flex-wrap:wrap; }
-.chip { padding:2px 8px; border-radius:999px; border:1px solid var(--bd); background:var(--bg); color:var(--tx); font-size:11px; cursor:pointer; font-family:ui-monospace,monospace; }
+.composer { border-top:1px solid var(--bd); background:var(--panel); padding:12px 24px 16px; }
+.composer-inner { max-width:1080px; margin:0 auto; display:flex; flex-direction:column; gap:7px; }
+.slash-bar { display:flex; gap:5px; flex-wrap:wrap; max-height:76px; overflow-y:auto; }
+.chip { padding:3px 8px; border-radius:5px; border:1px solid var(--bd); background:var(--bg); color:var(--mut); font-size:11px; cursor:pointer; font-family:ui-monospace,monospace; }
 .chip:hover { border-color:var(--acc); color:var(--acc); }
 .input-row { position:relative; display:flex; gap:8px; align-items:flex-end; }
 #completions { position:absolute; z-index:4; bottom:calc(100% + 6px); left:0; width:min(490px, 100%);
@@ -142,12 +164,39 @@ details.tool pre { margin:8px 0 0; padding:8px; background:var(--bg); border-rad
   border-radius:6px; background:transparent; color:var(--tx); font:inherit; cursor:pointer; }
 #completions button[aria-selected=true], #completions button:hover { background:var(--card); color:var(--acc); }
 #modelSelect, #workerModelSelect { width:100%; min-width:0; text-overflow:ellipsis; }
-textarea#prompt { flex:1; resize:vertical; field-sizing:content; min-height:54px; max-height:280px; overflow-y:auto; padding:11px 13px; border:1px solid var(--bd); border-radius:10px; background:var(--bg); color:var(--tx); font:inherit; line-height:1.45; }
+textarea#prompt { min-width:0; flex:1; resize:vertical; field-sizing:content; min-height:54px; max-height:280px; overflow-y:auto; padding:11px 13px; border:1px solid var(--bd); border-radius:10px; background:var(--bg); color:var(--tx); font:inherit; line-height:1.45; }
 aside.right { width:320px; background:var(--panel); border-left:1px solid var(--bd); padding:12px; overflow-y:auto; display:none; flex-direction:column; gap:12px; font-size:12px; }
 aside.right.open { display:flex; }
 aside.right h4 { margin:0 0 6px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--mut); display:flex; justify-content:space-between; align-items:center; }
 aside.right pre { margin:0; padding:8px; background:var(--bg); border:1px solid var(--bd); border-radius:6px; overflow-x:auto; font-size:11px; max-height:260px; white-space:pre-wrap; }
 aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px solid var(--bd); border-radius:6px; background:var(--bg); color:var(--tx); font:11.5px/1.4 ui-monospace,monospace; resize:vertical; }
+#refreshModels { margin-top:8px; }
+label[for="workerModelSelect"] { margin-top:8px; }
+.chat-title:disabled { cursor:default; }
+@media (max-width:900px) {
+  body { grid-template-columns:minmax(0,1fr); }
+  aside.left, aside.right { position:fixed; inset:0 auto 0 0; width:min(340px,100%); z-index:10; box-shadow:0 0 32px #0004; }
+  aside.left { display:none; }
+  aside.left.open { display:flex; }
+  aside.right { inset:0 0 0 auto; }
+  #openSidebar, #closeSidebar, #closeDrawer { display:inline-block; }
+  header.slim { padding:10px 14px; flex-wrap:wrap; }
+  .chat-heading { flex-basis:100%; order:1; }
+  .feed, .composer { padding:12px; }
+  .msg.assistant { padding:14px 15px 10px; }
+  .msg.user { max-width:95%; }
+  .slash-bar { flex-wrap:nowrap; overflow-x:auto; padding-bottom:4px; }
+  .chip { flex:none; }
+  .sb-settings { max-height:68dvh; }
+}
+@media (max-width:480px) {
+  .chat-actions .btn, #openSidebar { font-size:11px; padding:6px 8px; }
+  header.slim { gap:6px; }
+  #activeTitle { font-size:14px; }
+  .msg.assistant.markdown { font-size:14px; }
+  .working-bar, .perm-bar { width:calc(100% - 24px); }
+}
+@media (prefers-reduced-motion:reduce) { .ctx-fill { transition:none; } }
 </style>
 </head>
 <body>
@@ -156,9 +205,9 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
   <div class="auth-card">
     <h2>Minik-Ajan v3</h2>
     <div id="authHint" style="font-size:12px;color:var(--mut)">Sign in to your local profile.</div>
-    <input id="authUser" placeholder="Username (2-32 chars: letters, numbers, _ -)" autocomplete="username">
-    <input id="authPass" type="password" placeholder="Password (min 4 chars)" autocomplete="current-password">
-    <div id="authErr" style="color:#ef4444;font-size:12px;min-height:16px"></div>
+    <input id="authUser" aria-label="Username" placeholder="Username (2-32 chars: letters, numbers, _ -)" autocomplete="username">
+    <input id="authPass" aria-label="Password" type="password" placeholder="Password (min 4 chars)" autocomplete="current-password">
+    <div id="authErr" role="alert" style="color:var(--danger);font-size:12px;min-height:16px"></div>
     <div style="display:flex;gap:8px">
       <button class="btn primary" id="btnLogin" style="flex:1">Sign In</button>
       <button class="btn" id="btnRegister" style="flex:1" hidden>Register</button>
@@ -166,19 +215,20 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
   </div>
 </div>
 
-<aside class="left">
+<aside class="left" id="sidebar">
   <div class="brand">
     <div>
-      <strong style="font-size:13.5px">Minik-Ajan v3</strong>
+      <strong class="wordmark">MINIK<span>-</span>AJAN</strong>
       <div class="user-tag"><span id="userBadge">@...</span><button class="del-btn" id="btnLogout" title="Logout" style="font-size:11px">logout</button></div>
     </div>
     <button class="btn primary" id="btnNew">+ New</button>
+    <button class="btn" id="closeSidebar">Close</button>
   </div>
 
-  <div class="chat-list" id="chatList"></div>
+  <nav class="chat-list" id="chatList" aria-label="Chats"></nav>
 
   <details class="sb-settings" open>
-    <summary>Session Settings & Controls</summary>
+    <summary>Session settings</summary>
     <div class="set-grid">
       <div>
         <label class="set-label" for="modelSelect">Main model</label>
@@ -202,13 +252,13 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         </div>
       </div>
       <div>
-        <span class="set-label">Permissions (Inherited by /teamwork)</span>
+        <label class="set-label" for="permSel">Permissions (Inherited by /teamwork)</label>
         <select id="permSel">
           <option value="auto">Auto (workspace/container)</option>
           <option value="ask">Ask (prompt shell/sudo)</option>
           <option value="strict">Strict (prompt every edit+cmd)</option>
         </select>
-        <span class="set-label">Filesystem access</span>
+        <label class="set-label" for="accessSel">Filesystem access</label>
         <select id="accessSel">
           <option value="workspace">Workspace only</option>
           <option value="ask">Ask for outside paths</option>
@@ -217,7 +267,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         <div id="accessNote"></div>
       </div>
       <div>
-        <span class="set-label">Auto-Compact Context Limit (tokens)</span>
+        <label class="set-label" for="ctxLimitInput">Auto-Compact Context Limit (tokens)</label>
         <div style="display:flex;gap:5px">
           <input id="ctxLimitInput" type="number" min="2000" max="250000" step="1000" value="25000">
           <button class="btn" id="btnSetLimit">Set</button>
@@ -226,21 +276,21 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         <div id="ctxInfo" style="font-size:10.5px;color:var(--mut);margin-top:2px">0 / 25,000 tok</div>
       </div>
       <div>
-        <span class="set-label">Max Steps per Turn (3 or more, or off)</span>
+        <label class="set-label" for="maxStepsInput">Max Steps per Turn (3 or more, or off)</label>
         <div style="display:flex;gap:5px">
           <input id="maxStepsInput" value="25" placeholder="25 or off">
           <button class="btn" id="btnSetSteps">Set</button>
         </div>
       </div>
       <div>
-        <span class="set-label">Wall-Clock Budget (auto: 30s / 120s swarm, or off)</span>
+        <label class="set-label" for="budgetInput">Wall-Clock Budget (auto: 30s / 120s swarm, or off)</label>
         <div style="display:flex;gap:5px">
           <input id="budgetInput" placeholder="auto" style="flex:1">
           <button class="btn" id="btnSetBudget">Set</button>
         </div>
       </div>
       <div>
-        <span class="set-label">Swarm Research Mode</span>
+        <label class="set-label" for="swarmSel">Swarm Research Mode</label>
         <select id="swarmSel">
           <option value="auto">auto (parallel when 2+ workers)</option>
           <option value="on">on (pin playbook + 120s budget)</option>
@@ -277,18 +327,21 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 
 <main>
   <header class="slim">
-    <strong id="activeTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select or create a chat</strong>
-    <div id="slimStats" style="color:var(--mut);font-size:11.5px;white-space:nowrap"></div>
+    <button id="openSidebar" class="btn" aria-controls="sidebar" aria-expanded="false">Chats &amp; settings</button>
+    <div class="chat-heading">
+      <strong id="activeTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select or create a chat</strong>
+      <div id="slimStats" style="white-space:nowrap"></div>
+    </div>
     <div class="chat-actions">
       <button class="btn" id="copyChat">Copy chat</button>
       <button class="btn" id="saveChat">Save chat</button>
     </div>
   </header>
 
-  <div class="feed" id="feed"></div>
+  <div class="feed" id="feed" aria-label="Conversation"></div>
 
-  <div class="working-bar" id="workBar"><span class="dot"></span><span id="workText" style="flex:1">Minik-Ajan is working...</span><button class="btn danger" id="btnStopBar" style="padding:3px 10px;font-size:11.5px">Stop</button></div>
-  <div class="perm-bar" id="permBar">
+  <div class="working-bar" id="workBar" role="status"><span class="dot"></span><span id="workText" style="flex:1">Minik-Ajan is working...</span><button class="btn danger" id="btnStopBar" style="padding:3px 10px;font-size:11.5px">Stop</button></div>
+  <div class="perm-bar" id="permBar" role="alert">
     <strong style="color:var(--warn)">Permission needed:</strong>
     <span id="permDetails" style="flex:1;font-family:monospace;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto"></span>
     <input id="sudoPw" type="password" placeholder="sudo password" style="display:none;padding:4px 8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--tx)">
@@ -301,7 +354,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
       <div class="slash-bar" id="slashBar"></div>
       <div class="input-row">
         <div id="completions" role="listbox" aria-label="Command suggestions" hidden></div>
-        <textarea id="prompt" aria-autocomplete="list" aria-controls="completions" rows="1" placeholder="Message Minik-Ajan or type /stop, /plan, /edit, /compact, /new, /learn, /remember, /permissions, /teamwork, /<skill>..."></textarea>
+        <textarea id="prompt" aria-autocomplete="list" aria-controls="completions" rows="1" aria-label="Message" placeholder="Message Minik-Ajan or type / for commands"></textarea>
         <button class="btn danger" id="btnStop" style="display:none;height:46px;padding:0 16px">Stop</button>
         <button class="btn primary" id="btnSend" style="height:46px;padding:0 18px">Send</button>
       </div>
@@ -310,6 +363,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 </main>
 
 <aside class="right" id="drawer">
+  <button class="btn" id="closeDrawer">Close inspector</button>
   <div>
     <h4>User Memory (MEMORY.md) <button class="btn" id="btnSaveMem" style="padding:2px 7px;font-size:10.5px">Save</button></h4>
     <textarea id="memBox" placeholder="Long-term facts & preferences saved across all your chats (or use /remember <note>)..."></textarea>
@@ -641,13 +695,15 @@ function renderActivity(ev) {
     tray.calls++;
     if (worker) worker.calls++;
   } else if (ev.type === 'team') {
-    parent.body.append(messageBox(teamMessage(ev), ev));
+    const box = teamMessage(ev);
+    if (ev.meta?.parallel) box.classList.add('notice');
+    parent.body.append(messageBox(box, ev));
     if (worker && ev.meta?.status) worker.status = ev.meta.status;
   } else {
     parent.body.append(messageBox(mk('div', 'msg progress', ev.text), ev));
   }
   if (worker) {
-    worker.summary.textContent = worker.role + (worker.model ? ' · ' + worker.model : '') + ' · ' + worker.status + ' · ' + worker.calls + ' tools';
+    worker.summary.textContent = worker.role + (worker.model ? ' · ' + worker.model : '') + ' · ' + worker.status + ' · ' + worker.calls + (worker.calls === 1 ? ' tool' : ' tools');
   }
   tray.summary.textContent = 'Activity · ' + tray.workers.size + ' agents · ' + tray.calls + ' tools';
 }
@@ -683,6 +739,14 @@ let modelOptions = [];
 let commandOptions = [];
 let completionIndex = 0;
 
+function modelOption(value) {
+  const [provider, model] = value.split(' ', 2);
+  const label = model?.includes('/') ? provider + ' · ' + model.split('/').at(-1) : value;
+  const option = new Option(label, value);
+  option.title = value;
+  return option;
+}
+
 async function loadModels() {
   const button = $('refreshModels');
   button.disabled = true;
@@ -697,7 +761,7 @@ async function loadModels() {
       const select = $(id);
       select.replaceChildren(new Option(id === 'modelSelect' ? 'Default' : 'Inherit main model',
                                         id === 'modelSelect' ? 'default' : 'inherit'));
-      for (const model of modelOptions) select.add(new Option(model, model));
+      for (const model of modelOptions) select.add(modelOption(model));
     }
     if (currentState) showModels(currentState);
     button.textContent = 'Refresh models';
@@ -716,9 +780,10 @@ function showModels(state) {
   for (const [id, value] of Object.entries(choices)) {
     const select = $(id);
     if (!Array.from(select.options).some(option => option.value === value)) {
-      select.add(new Option(value, value));
+      select.add(modelOption(value));
     }
     if (select.value !== value) select.value = value;
+    select.title = value;
     select.disabled = state.status === 'running';
   }
 }
@@ -833,6 +898,7 @@ function renderState(st) {
   currentState = st;
   showModels(st);
   $('activeTitle').textContent = st.title || st.id;
+  $('activeTitle').title = st.title || st.id;
   const est = st.context_est_tokens || 0;
   const lim = st.context_limit_tokens || 25000;
   const pct = Math.min(100, Math.round((est / Math.max(lim, 1)) * 100));
@@ -841,6 +907,7 @@ function renderState(st) {
   const tpsBadge = res.avg_tps ? ` · ${res.avg_tps} t/s` : '';
   const bBadge = st.budget_enabled === false ? ' · budget OFF' : (st.budget_override_s ? ` · ${st.budget_override_s}s` : ` · ${st.classic_budget_s || 30}s/${st.swarm_budget_s || 120}s`);
   $('slimStats').textContent = `${st.execution_mode.toUpperCase()} · ${st.agent_mode.toUpperCase()} · ${st.model}${vramBadge}${tpsBadge}${bBadge} · ${(st.usage_totals?.total_tokens || 0).toLocaleString()} tok · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(5)}`;
+  $('slimStats').title = $('slimStats').textContent;
   $('btnModeDocker').classList.toggle('active-pill', st.execution_mode === 'docker');
   $('btnModeFolder').classList.toggle('active-pill', st.execution_mode === 'folder');
   $('btnAgentEdit').classList.toggle('active-pill', st.agent_mode === 'edit');
@@ -888,11 +955,13 @@ async function refreshList() {
   list.forEach(st => {
     const item = mk('div', `chat-item ${st.id === activeId ? 'active' : ''}`);
     const row = mk('div', 'chat-row');
-    const title = mk('span', 'chat-title');
+    const title = mk('button', 'chat-title');
+    title.disabled = st.status === 'unavailable';
     if (st.status === 'running') title.append(mk('span', 'dot'));
     title.append(document.createTextNode(st.title || st.id));
     const del = mk('button', 'del-btn', '×');
     del.title = 'Delete chat';
+    del.setAttribute('aria-label', 'Delete ' + (st.title || st.id));
     del.onclick = async e => { e.stopPropagation(); await api(`/api/sessions/${st.id}`, {method:'DELETE'}); if (activeId === st.id) { es?.close(); activeId = null; updatePerm(null); $('feed').replaceChildren(); } await refreshList(); };
     row.append(title, del);
     const pills = mk('div', 'pills');
@@ -913,6 +982,7 @@ async function refreshList() {
 
 async function selectChat(id) {
   activeId = id;
+  toggleSidebar(false);
   updatePerm(null);
   if (es) { es.close(); es = null; }
   const res = await api(`/api/sessions/${id}`);
@@ -1044,7 +1114,30 @@ $('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInp
 $('btnFullOutToggle').onclick = () => { showFullOutput = !showFullOutput; localStorage.setItem('minik_full_output', showFullOutput ? '1' : '0'); syncFullOutBtn(); rerenderFeed(); };
 syncFullOutBtn();
 $('btnSetBudget').onclick = () => activeId && sendText('/budget ' + ($('budgetInput').value.trim() || 'auto'));
-$('btnToggleDrawer').onclick = () => { $('drawer').classList.toggle('open'); syncMeta(); loadMemory(); };
+function toggleSidebar(open) {
+  $('sidebar').classList.toggle('open', open);
+  if (open) $('drawer').classList.remove('open');
+  $('openSidebar').setAttribute('aria-expanded', open);
+  if (open) $('closeSidebar').focus();
+}
+$('openSidebar').onclick = () => toggleSidebar(true);
+$('closeSidebar').onclick = () => { toggleSidebar(false); $('openSidebar').focus(); };
+$('closeDrawer').onclick = () => {
+  $('drawer').classList.remove('open');
+  ($('openSidebar').offsetWidth ? $('openSidebar') : $('btnToggleDrawer')).focus();
+};
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || $('editDialog').open) return;
+  if ($('sidebar').classList.contains('open')) $('closeSidebar').click();
+  else if ($('drawer').classList.contains('open')) $('closeDrawer').click();
+});
+$('btnToggleDrawer').onclick = () => {
+  $('drawer').classList.toggle('open');
+  toggleSidebar(false);
+  if ($('drawer').classList.contains('open')) $('memBox').focus();
+  syncMeta();
+  loadMemory();
+};
 $('btnSaveMem').onclick = async () => {
   await api('/api/memory', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({memory:$('memBox').value})});
   $('btnSaveMem').textContent = 'Saved!'; setTimeout(() => $('btnSaveMem').textContent = 'Save', 1200);
