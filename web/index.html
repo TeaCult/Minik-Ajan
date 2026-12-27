@@ -101,6 +101,18 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .worker > summary { cursor:pointer; font-weight:600; color:var(--tx); overflow-wrap:anywhere; }
 .message-actions { display:flex; gap:6px; justify-content:flex-end; margin-top:6px; }
 .message-actions .btn, .chat-actions .btn { font-size:11px; padding:3px 8px; white-space:nowrap; }
+/* Keep status text and its action on one row, including in worker panels. */
+.msg:is(.slash, .system, .critic, .progress, .error) {
+  display:flex; align-items:center; gap:6px; padding:2px 7px;
+  border-radius:5px; font-size:12px; line-height:1.35; overflow-wrap:anywhere;
+}
+.msg:is(.slash, .system, .critic, .progress, .error) .message-actions {
+  flex:none; margin:0 0 0 auto;
+}
+.msg:is(.slash, .system, .critic, .progress, .error) .btn {
+  padding:1px 5px; font-size:11px; line-height:1.3;
+}
+.msg.slash + .msg.slash, .msg.system + .msg.system { margin-top:-7px; }
 .chat-actions { display:flex; gap:6px; }
 header.slim { flex-wrap:wrap; }
 #slimStats { overflow:hidden; text-overflow:ellipsis; }
@@ -654,6 +666,13 @@ function renderEvent(ev, record = true) {
   const text = steering ? '[live] ' + ev.text : ev.text;
   const box = ev.type === 'assistant' ? markdownMessage(ev) :
     mk('div', 'msg ' + (ev.type === 'usage' ? 'system' : ev.type) + (steering ? ' steering' : ''), text);
+  if (ev.type === 'slash') {
+    const status = text.match(/^(.+?): \*\*(ON|OFF|AUTO)\*\*\. Use (\/\S+ .+)\.$/);
+    if (status) {
+      box.title = status[3];
+      box.replaceChildren(mk('span', '', status[1]), mk('strong', '', status[2]));
+    }
+  }
   if (ev.type === 'usage') box.textContent = 'Telemetry: ' + text;
   if (ev.type === 'critic') box.classList.add(ev.meta?.health || 'ok');
   feed.append(messageBox(box, ev));
