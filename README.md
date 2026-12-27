@@ -179,40 +179,40 @@ To eliminate single-provider rate limits and hangs during parallel research swar
 
 ## See It in Action
 
-### Budget and urgency in a research session
+### Model selection and research in the Web UI
 
-This run used `gemini-4-neon-low` with a **200-second wall-clock budget** and a separate **200-step limit**. Meta-Cog flagged off-topic searches and suggested more focused checks. With the time budget running low, Minik-Ajan switched to final synthesis and returned a Turkish briefing in **185.9 seconds**. The report marks claims that still needed evidence as `[UNVERIFIED]`.
+The sidebar shows **AGY Gemini Neon Low** as the main model and **Codex Luna** as the worker model. The main agent handled this question with **12 tool calls and zero subagents**. The chat shows progress warnings, a Turkish Markdown reply and the controls for copying, editing and saving the conversation.
 
 <p align="center">
-  <img src="screenshots/v31_budget_urgency_metacog_live.jpg" alt="Minik-Ajan research chat showing a 200-second budget, urgency controls, progress warnings, a Turkish briefing and budget_reached telemetry at 185.9 seconds" width="100%" />
+  <img src="screenshots/model_selection_research.jpg" alt="Model selectors, session controls and a Turkish research reply with 12 tool calls and no subagents" width="100%" />
 </p>
 
-### Compact v3.0 Showcase — Autonomous Street Fighter II Netplay Build (`DeepSeek-V4.1-Flash`, `~$0.058`)
+### Budget and urgency in a research session
 
-In one Docker-isolated session (`~$0.058`), Minik-Ajan researched EmulatorJS cores, built an HTTP Range ZIP extractor and Python Socket.IO netplay backend, fixed missing WASM assets, and delivered working 1P Solo + 2P Netplay modes:
+With a **200-second budget**, the Gemini run above switched to final synthesis and returned a partial briefing in **185.9 seconds**. The local Ollama example below shows a different outcome. The first turn reached its **60-second budget**. After the user enabled urgency mode, the follow-up on `lfm3:latest` passed the goal check and finished in **38.77 seconds**.
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="screenshots/v3_01_prompt_and_setup.jpeg" alt="Docker Mode Prompt & Skill Pinning" width="100%" /><br/>
-      <sub>Docker mode prompt &amp; <code>/grounded-coding</code> skill</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="screenshots/v3_02_live_narration_and_sidebar.jpeg" alt="Live Narration & Sidebar Controls" width="100%" /><br/>
-      <sub>Live <code>🔵</code> narration, context meter &amp; slash bar</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="screenshots/v3_03_sf2_live_side_by_side.jpeg" alt="Live Playable Street Fighter II Side-by-Side" width="100%" /><br/>
-      <sub>Playable Street Fighter II side-by-side</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="screenshots/v3_04_netplay_lobby_and_match.jpeg" alt="1P Solo / 2P Netplay Lobby & Running Match" width="100%" /><br/>
-      <sub>1P Solo / 2P Netplay lobby &amp; live match</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="screenshots/v31_budget_urgency_metacog_live.jpg" alt="Local Ollama session with a 60-second budget, urgency mode enabled and a follow-up completed in 38.77 seconds" width="92%" />
+</p>
+
+### Street Fighter II netplay demonstration (v3.0)
+
+The Docker session used DeepSeek V4.1 Flash to build a browser lobby with solo play and two-player rooms. The screenshots show the initial request, the lobby and startup screen, and the agent investigating missing emulator files beside the game preview.
+
+<p align="center">
+  <img src="screenshots/v3_01_prompt_and_setup.jpeg" alt="Docker session with the initial request, context settings and grounded-coding skill load" width="100%" />
+  <br/><sub>Project request and skill setup</sub>
+</p>
+
+<p align="center">
+  <img src="screenshots/v3_04_netplay_lobby_and_match.jpeg" alt="Solo and two-player lobby controls beside the emulator startup screen" width="100%" />
+  <br/><sub>Lobby controls and emulator startup</sub>
+</p>
+
+<p align="center">
+  <img src="screenshots/v3_03_sf2_live_side_by_side.jpeg" alt="Game preview beside Minik-Ajan investigating missing emulator files" width="100%" />
+  <br/><sub>Game preview and live troubleshooting</sub>
+</p>
 
 ### Verified Local GPU Swarm Telemetry (`v3.1`, `lfm3:latest` on AMD RX 7600 XT 16 GB)
 
