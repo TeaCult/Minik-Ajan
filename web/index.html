@@ -66,7 +66,7 @@ aside.left { background:var(--panel); border-right:1px solid var(--bd); display:
 .ctx-fill { height:100%; background:var(--acc); width:0%; transition:width .25s; }
 main { display:flex; flex-direction:column; min-width:0; min-height:0; }
 header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12.5px; }
-.feed { flex:1; overflow-y:auto; padding:18px 24px; display:flex; flex-direction:column; gap:10px; max-width:1200px; width:100%; margin:0 auto; }
+.feed { flex:1; overflow-y:auto; overflow-anchor:none; padding:18px 24px; display:flex; flex-direction:column; gap:10px; max-width:1200px; width:100%; margin:0 auto; }
 .msg { padding:11px 15px; border-radius:12px; max-width:90%; white-space:pre-wrap; word-break:break-word; }
 .msg.user { align-self:flex-end; background:var(--acc); color:#fff; }
 .msg.user.steering { border:1px dashed rgba(255,255,255,.7); }
@@ -284,6 +284,13 @@ let showFullOutput = localStorage.getItem('minik_full_output') === '1';
 let feedEvents = [];
 const $ = id => document.getElementById(id);
 
+// Background events can grow the feed without changing the reader's intent.
+let followReplies = true;
+$('feed').onscroll = () => {
+  const feed = $('feed');
+  followReplies = feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 8;
+};
+
 function mk(tag, cls, text) {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -348,9 +355,14 @@ function syncFullOutBtn() {
 }
 
 function rerenderFeed() {
+  const feed = $('feed');
+  const top = feed.scrollTop;
+  const open = Array.from(feed.querySelectorAll('details'), panel => panel.open);
   curTurnTools = null;
-  $('feed').replaceChildren();
+  feed.replaceChildren();
   feedEvents.forEach(e => renderEvent(e, false));
+  feed.querySelectorAll('details').forEach((panel, i) => { panel.open = open[i]; });
+  feed.scrollTop = top;
 }
 
 const markdownTags = new Set('p h1 h2 h3 h4 h5 h6 blockquote ol ul li strong em s code a br hr table thead tbody tr th td'.split(' '));
@@ -441,7 +453,6 @@ function renderEvent(ev, record = true) {
     curTurnTools._ms += Number(ev.meta?.elapsed_ms) || 0;
     const errTxt = curTurnTools._err ? ` · ${curTurnTools._err} err` : '';
     curTurnTools._sum.textContent = `Tools used in this turn (${curTurnTools._count} call${curTurnTools._count === 1 ? '' : 's'}${errTxt} · ${(curTurnTools._ms / 1000).toFixed(2)}s)`;
-    feed.append(curTurnTools);
   } else if (ev.type === 'assistant') {
     feed.append(markdownMessage(ev));
   } else if (ev.type === 'team') {
@@ -458,17 +469,15 @@ function renderEvent(ev, record = true) {
     feed.append(mk('div', 'msg system', `Telemetry: ${ev.text}`));
   } else if (ev.type === 'progress') {
     feed.append(mk('div', 'msg progress', `🔵 ${ev.text || ''}`));
-    if (curTurnTools) feed.append(curTurnTools);
   } else if (ev.type === 'critic') {
     const h = (ev.meta && ev.meta.health) || 'ok';
     feed.append(mk('div', `msg critic ${h}`, `🟣 Meta-Cog: ${ev.text || ''}`));
-    if (curTurnTools) feed.append(curTurnTools);
   } else if (ev.type === 'user' && isSteering) {
     feed.append(mk('div', 'msg user steering', `[live] ${ev.text || ''}`));
   } else {
     feed.append(mk('div', `msg ${ev.type || 'system'}`, ev.text || ''));
   }
-  feed.scrollTop = feed.scrollHeight;
+  if (record && followReplies && ev.type === 'assistant') feed.scrollTop = feed.scrollHeight;
 }
 
 function renderSlashBar(skills) {
@@ -589,6 +598,8 @@ async function selectChat(id) {
   feedEvents = [];
   $('feed').replaceChildren();
   data.events.forEach(e => renderEvent(e));
+  followReplies = true;
+  $('feed').scrollTop = $('feed').scrollHeight;
   updatePerm(data.pending_permission);
   es = new EventSource(`/api/sessions/${id}/stream?offset=${data.total_events}`);
   es.onmessage = e => {
