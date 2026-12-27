@@ -1,6 +1,12 @@
 # Environment & Secrets
 .env
 config.env
+.netrc
+.env.local
+.env.*.local
+*.pem
+*.p12
+*.pfx
 *.key
 
 # Agent runtime workspaces & logs
@@ -9,6 +15,9 @@ kb_uploads/
 raw_activity/
 __pycache__/
 *.pyc
+.ruff_cache/
+.pytest_cache/
+bench_datasets/
 STATE.json
 INCOMING_MESSAGE.md
 PERMISSION_REQUEST.json

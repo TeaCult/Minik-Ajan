@@ -256,8 +256,11 @@ class AgentSession:
                 self._sync_mode_skills()
             if cmd == "gpu":
                 self._snapshot()
-            self._refresh_system_message()
-            self._save_state()
+            # Meta-cognition runs outside the prompt. A live toggle must leave the
+            # in-flight assistant message and its tool replies untouched.
+            if cmd != "meta-cog":
+                self._refresh_system_message()
+            self._save_state(settings_only=cmd == "meta-cog")
         value = self.swarm_mode.upper() if swarm else "ON" if getattr(self, attr) else "OFF"
         result = self._slash(f"{label}: **{value}**. Use /{cmd} {choices}.")
         return self._send(task) if task and arg != "off" else result
@@ -425,10 +428,16 @@ class AgentSession:
             except (OSError, ValueError, TypeError) as exc:
                 print(f"Unable to restore {path}: {exc}", file=sys.stderr)
 
-    def _save_state(self) -> None:
+    def _save_state(self, *, settings_only: bool = False) -> None:
         if not self.session_dir:
             return
-        self.runtime.skills.refresh()
+        # Serialize a live settings change with normal turn checkpoints.
+        with self._state_lock:
+            self._write_state(settings_only)
+
+    def _write_state(self, settings_only: bool) -> None:
+        if not settings_only:
+            self.runtime.skills.refresh()
         self.usage_totals["redactions_count"] = self.runtime.redactions_count
         cur_ctx_tokens = _messages_char_len(self.messages) // 4
         state = {
@@ -458,7 +467,10 @@ class AgentSession:
             "usage_totals": self.usage_totals,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        for path, data in ((self._messages_path(), self.messages), (self._state_path(), state)):
+        files = [(self._state_path(), state)]
+        if not settings_only:
+            files.insert(0, (self._messages_path(), self.messages))
+        for path, data in files:
             temp = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
             try:
                 temp.write_text(json.dumps(data, ensure_ascii=False, indent=2 if data is state else None), encoding="utf-8")
@@ -673,9 +685,10 @@ class AgentSession:
             "step": step, "tool": call.name, "elapsed_ms": round(elapsed, 1),
             "error": failed, "out_chars": len(output),
         })
-        if self.meta_cog_enabled:
-            preview = output.replace("\n", " ")[:220]
-            turn.recent_digest.append(f"s{step} {call.name}({'ERR' if failed else 'OK'}): {preview}")
+        # Keep the last eight results available if Meta-Cog is switched on mid-turn.
+        preview = output.replace("\n", " ")[:220]
+        turn.recent_digest.append(f"s{step} {call.name}({'ERR' if failed else 'OK'}): {preview}")
+        del turn.recent_digest[:-8]
 
         args = json.dumps(call.args, ensure_ascii=False, default=str)
         summary = f"{call.name}({args[:110]}) -> {len(output)}c in {elapsed:.0f}ms"
@@ -925,7 +938,7 @@ class AgentSession:
             from internal_tools.review import run_meta_critic
 
             snap = self._snapshot()
-            digest = "\n".join(turn.recent_digest[-8:])
+            digest = "\n".join(turn.recent_digest)
             verdict, c_usage, c_ms = run_meta_critic(
                 turn.user_text, step, rem_c, snap.get("vram_pct"), digest, self.cfg, cancel_event=self._stop_event,
                 deadline_ts=self.runtime.control.deadline

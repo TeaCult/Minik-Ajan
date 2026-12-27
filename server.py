@@ -413,6 +413,19 @@ def _git_diff_safe(ws: Path) -> str:
         return "(git unavailable)"
 
 
+def _steer_turn(sess: AgentSession, text: str) -> dict[str, bool]:
+    """Apply live controls locally and send ordinary steering to the agent."""
+    command, *args = text.lower().split()
+    name = command.removeprefix("/")
+    if command.startswith("/") and sess._ALIASES.get(name, name) == "meta-cog" and args in (["on"], ["off"]):
+        sess._set_switch("meta-cog", args[0])
+        return {"ok": True, "applied": True}
+    if command in ("/access", "/permissions", "/docker", "/folder", "/steps", "/budget"):
+        return {"ok": False, "busy": True}
+    sess.enqueue_user_message(text)
+    return {"ok": True, "injected": True}
+
+
 def _queue_turn(key: str, sess: AgentSession, text: str) -> dict[str, bool] | None:
     def worker() -> None:
         current = text
@@ -436,10 +449,7 @@ def _queue_turn(key: str, sess: AgentSession, text: str) -> dict[str, bool] | No
         if key in _STOPPING or _SESSIONS.get(key) is not sess:
             return None
         if key in _WORKERS:
-            if text.split(maxsplit=1)[0].lower() in ("/access", "/permissions", "/docker", "/folder", "/steps", "/budget"):
-                return {"ok": False, "busy": True}
-            sess.enqueue_user_message(text)
-            return {"ok": True, "injected": True}
+            return _steer_turn(sess, text)
         sess._stop_event.clear()
         thread = threading.Thread(target=worker, daemon=True)
         _WORKERS[key] = thread

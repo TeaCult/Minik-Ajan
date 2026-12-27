@@ -558,6 +558,40 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
         self.assertFalse((runtime.permission_dir / "PERMISSION_REQUEST.json").exists())
         self.assertFalse((runtime.workspace_dir / "test").exists())
 
+    def test_live_meta_cog_toggle_is_a_control_not_a_prompt(self):
+        session = self.session(execution_mode="folder", meta_cog_enabled=False, budget_enabled=False)
+        key = "test:live"
+        server._SESSIONS[key] = session
+        self.addCleanup(server._SESSIONS.pop, key, None)
+        started, release = threading.Event(), threading.Event()
+
+        responses = iter([reply("", tool("list")), reply("", tool("list", path=".")), reply("done")])
+
+        def provider(*args, **kwargs):
+            if len(session.messages) > 2 and not started.is_set():
+                started.set()
+                release.wait(3)
+            return next(responses)
+
+        verdict = {"health": "ok", "issue": "", "steer": ""}
+        with patch("wrapper.call_llm", side_effect=provider), \
+                patch("internal_tools.review.run_meta_critic", return_value=(verdict, {}, 1)) as critic:
+            server._queue_turn(key, session, "inspect")
+            worker = server._WORKERS[key]
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(server._queue_turn(key, session, "/meta-cog on"), {"ok": True, "applied": True})
+                state = json.loads((session.session_dir / "session_state.json").read_text())
+                self.assertTrue(state["meta_cog_enabled"])
+                self.assertTrue(session._inbox.empty())
+            finally:
+                release.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            critic.assert_called_once()
+            self.assertIn("s1 list", critic.call_args.args[4])
+            self.assertEqual([m["content"] for m in session.messages if m["role"] == "user"], ["inspect"])
+
     def test_web_stop_and_delete_join_workers(self):
         for delete in (False, True):
             with self.subTest(delete=delete):

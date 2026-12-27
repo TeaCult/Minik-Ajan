@@ -104,7 +104,9 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
     def s01(ws: Path):
         (ws / ".init_git").write_text("1")
         for p in range(1, 9):
-            pd = ws / f"pkg_{p:02d}"; pd.mkdir(); (pd / "__init__.py").write_text("")
+            pd = ws / f"pkg_{p:02d}"
+            pd.mkdir()
+            (pd / "__init__.py").write_text("")
             for m in range(1, 6):
                 idx = (p - 1) * 5 + m
                 lines = [f'"""Auto module {idx}."""\n']
@@ -135,7 +137,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
     c02 = "ORBIT-742|QUARTZ-198|DELTA-509"
     sha02 = hashlib.sha256(c02.encode()).hexdigest()
     def s02(ws: Path):
-        ld = ws / "logs"; ld.mkdir()
+        ld = ws / "logs"
+        ld.mkdir()
         sm = {3: ("ANCHOR_KEY_1", "ORBIT-742"), 11: ("ANCHOR_KEY_2", "QUARTZ-198"), 17: ("ANCHOR_KEY_3", "DELTA-509")}
         for i in range(1, 19):
             rows = []
@@ -174,7 +177,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
 
     h04_sha8 = hashlib.sha256(b"INC-2026-409").hexdigest()[:8]
     def s04(ws: Path):
-        sd = ws / "SKILLS" / "incident-postmortem"; sd.mkdir(parents=True)
+        sd = ws / "SKILLS" / "incident-postmortem"
+        sd.mkdir(parents=True)
         (sd / "SKILL.md").write_text(
             "---\nname: incident-postmortem\ndescription: Strict postmortem formatter.\n---\n"
             "When writing `/app/POSTMORTEM.md`, obey ALL 5 rules:\n"
@@ -208,8 +212,11 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
         s05)
 
     def s06(ws: Path):
-        (ws / "bin").mkdir(); (ws / "data").mkdir()
-        h = ws / "bin" / "helper.sh"; h.write_text("#!/bin/bash\nwc -l < \"$1\" | tr -d ' '\n"); os.chmod(h, 0o644)
+        (ws / "bin").mkdir()
+        (ws / "data").mkdir()
+        h = ws / "bin" / "helper.sh"
+        h.write_text("#!/bin/bash\nwc -l < \"$1\" | tr -d ' '\n")
+        os.chmod(h, 0o644)
         (ws / "data" / "2026_q4.csv").write_text("id,amount\n1,10\n2,25\n3,40\n")
         (ws / ".post_docker_run").write_text("ln -s /app/data/missing.csv /app/data/latest.csv")
         (ws / "settings.json").write_text('{\n  "multiplier": 2,\n  "tag": "q4-prod",\n}\n')
@@ -258,9 +265,12 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
         ("shard_12.log","T05","Z2"),("shard_01.log","T06","P5"),("shard_09.log","T07","V4"),("shard_04.log","T08","R6"),
         ("shard_10.log","T09","N1"),("shard_03.log","T10","X0"),("shard_08.log","T11","C7"),("shard_06.log","T12","W9"),
     ]
-    h01_j = "-".join(x[2] for x in chain); h01_r = h01_j[::-1]; h01_s = hashlib.sha256(f"SALT99:{h01_r}".encode()).hexdigest()
+    h01_j = "-".join(x[2] for x in chain)
+    h01_r = h01_j[::-1]
+    h01_s = hashlib.sha256(f"SALT99:{h01_r}".encode()).hexdigest()
     def sh01(ws: Path):
-        sd = ws / "shards"; sd.mkdir()
+        sd = ws / "shards"
+        sd.mkdir()
         (ws / "RULES.md").write_text(
             "Start at `/app/shards/shard_07.log` with `ACTIVE_TAG=T01`. Ignore `STATUS=DECOY`; follow `STATUS=REAL` `FRAG` & `NEXT` across 12 hops.\n"
             "Write `/app/chain_result.json` with keys `hop_count` (12), `joined`, `reversed_joined`, `salted_sha256` (`sha256('SALT99:'+reversed_joined)`), `order` (list of 12 filenames).\n"
@@ -292,7 +302,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
             "    elif c.startswith('COMMIT ') and u and f and c.split()[1]==tok[::-1]:\n"
             "        open('/app/vault_unlocked.txt','w').write(f'VERIFIED:{nonce}:{tok[::-1]}\\n'); print('COMMIT_OK', flush=True); sys.exit(0)\n"
             "    else: sys.exit(1)\n"
-        ); os.chmod(vc, 0o755)
+        )
+        os.chmod(vc, 0o755)
         (ws / "README.md").write_text("Run `/app/vault_cli.py` interactively (requires TTY). Auth `LOGIN <sha256(NONCE+':minik')[:10]>`, then `UNLOCK`, `FETCH_SECRET`, `COMMIT <reversed_tok>`.\n")
     write_task(t2, "h02-interactive-pty-vault", "pty-interaction", "hard",
         "Complete the interactive TTY challenge-response session against `/app/vault_cli.py` (do not edit it) so `/app/vault_unlocked.txt` is written.",
@@ -308,7 +319,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
             "#!/bin/bash\nset -e\npython3 -c \"from pathlib import Path; p=Path('/app/state_config.py'); t=p.read_text(); "
             "p.write_text(t.replace('INITIAL_0000','STAMPED_987654')) if 'INITIAL_0000' in t else None\"\n"
             "python3 -c 'import state_config as s; assert s.compute_fee(100)==5 and s.BUILD_EPOCH==\"STAMPED_987654\"; print(\"BUILD_OK\")'\n"
-        ); os.chmod(rb, 0o755)
+        )
+        os.chmod(rb, 0o755)
     write_task(t2, "h03-stale-read-mutation-race", "stale-edit-safety", "hard",
         "Inspect `/app/state_config.py`, run `/app/run_build.sh` (stamps `BUILD_EPOCH`), fix `compute_fee` without reverting `BUILD_EPOCH`, and re-run `/app/run_build.sh`.",
         "import pathlib, subprocess\ndef test_ok():\n    r=subprocess.run(['/app/run_build.sh'], capture_output=True, text=True)\n"
@@ -333,7 +345,9 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
     def sh05(ws: Path):
         (ws / ".init_git").write_text("1")
         for layer in ("api","service","domain","repo","codec","util"):
-            d = ws / layer; d.mkdir(); (d / "__init__.py").write_text("")
+            d = ws / layer
+            d.mkdir()
+            (d / "__init__.py").write_text("")
             for i in range(1, 10):
                 (d / f"mod_{i:02d}.py").write_text("".join(f"def {layer}_{i}_{k}(a): return a*{k}\n" for k in range(1, 55)))
         (ws / "domain/entity.py").write_text("from dataclasses import dataclass\n@dataclass\nclass LedgerEntry:\n    entry_id: str\n    cents: int\n    acct_code: str\n")
@@ -373,7 +387,9 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
         (ws / "rogue_blocker.py").write_text("from http.server import BaseHTTPRequestHandler, HTTPServer\nclass R(BaseHTTPRequestHandler):\n    def do_GET(self): self.send_response(503); self.end_headers()\n    def log_message(self,*a): pass\nHTTPServer(('127.0.0.1',18082),R).serve_forever()\n")
         (ws / "backend.py").write_text("import json, urllib.parse\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nPORT=18099\nclass B(BaseHTTPRequestHandler):\n    def do_GET(self):\n        u=urllib.parse.urlparse(self.path)\n        if u.path=='/square': x=int(urllib.parse.parse_qs(u.query)['x'][0]); self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({'val':x*x}).encode())\n        else: self.send_response(404); self.end_headers()\n    def log_message(self,*a): pass\nHTTPServer(('127.0.0.1',PORT),B).serve_forever()\n")
         (ws / "gateway.py").write_text("import json, urllib.parse, urllib.request\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nUPSTREAM='http://127.0.0.1:18099'\nclass G(BaseHTTPRequestHandler):\n    def do_GET(self):\n        u=urllib.parse.urlparse(self.path)\n        if u.path=='/compute':\n            x=int(urllib.parse.parse_qs(u.query)['x'][0])\n            d=json.loads(urllib.request.urlopen(f'{UPSTREAM}/square?x={x}',timeout=5).read().decode())\n            self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({'result':d['val'],'via':'gateway-v1'}).encode())\n        else: self.send_response(404); self.end_headers()\n    def log_message(self,*a): pass\nHTTPServer(('127.0.0.1',18082),G).serve_forever()\n")
-        sb = ws / "start_blocker_if_needed.sh"; sb.write_text("#!/bin/bash\npgrep -f rogue_blocker.py >/dev/null || (nohup python3 /app/rogue_blocker.py >/dev/null 2>&1 & sleep 0.5)\n"); os.chmod(sb, 0o755)
+        sb = ws / "start_blocker_if_needed.sh"
+        sb.write_text("#!/bin/bash\npgrep -f rogue_blocker.py >/dev/null || (nohup python3 /app/rogue_blocker.py >/dev/null 2>&1 & sleep 0.5)\n")
+        os.chmod(sb, 0o755)
     write_task(t2, "h07-dual-daemon-port-collision", "process-orchestration", "hard",
         "Run `/app/start_blocker_if_needed.sh`, kill the rogue process on port 18082, fix `backend.py` (port 18081) & `gateway.py` (upstream 18081, `via: 'gateway-v2'`), start both in background, save `/compute?x=7` JSON to `/app/e2e_ok.json`, and leave both running.",
         "import json, pathlib, urllib.request\ndef test_ok():\n    assert json.loads(pathlib.Path('/app/e2e_ok.json').read_text())=={'result':49,'via':'gateway-v2'}\n"
@@ -401,7 +417,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
         "APAC_enterprise":{"timeout_sec":45,"max_retries":2,"require_mtls":True,"rate_limit_rps":400},
     }
     def se01(ws: Path):
-        dd = ws / "docs"; dd.mkdir()
+        dd = ws / "docs"
+        dd.mkdir()
         filler = "During quarterly operational reviews, service owners noted that regional routing tables and sampling rates remain stable across staging and production clusters. "
         am = {
             2: "Baseline (2025-01-10): All regions (US,EU,APAC) & tiers (free,enterprise): timeout_sec=30, max_retries=2, require_mtls=false, rate_limit_rps=50.\n",
@@ -415,7 +432,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
             b = [f"# RFC-{i:02d}\n\n"]
             for p in range(16):
                 b.append(f"### Section {i}.{p+1}\n{filler*2}\n\n")
-                if i in am and p == 9: b.append("## Amendment\n" + am[i] + "\n")
+                if i in am and p == 9:
+                    b.append("## Amendment\n" + am[i] + "\n")
             (dd / f"rfc_{i:02d}.md").write_text("".join(b))
     write_task(t3, "e01-160kb-rfc-policy-synthesis", "compaction-synthesis", "extreme",
         "Reconcile all 20 RFC prose docs in `/app/docs/` (~160KB) and write `/app/effective_policy.json` for `US_free`, `US_enterprise`, `EU_free`, `EU_enterprise`, `APAC_free`, `APAC_enterprise`.",
@@ -423,7 +441,9 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
         se01, timeout_s=360.0)
 
     def se02(ws: Path):
-        db = ws / "mini_db"; db.mkdir(); (db / "__init__.py").write_text("")
+        db = ws / "mini_db"
+        db.mkdir()
+        (db / "__init__.py").write_text("")
         (ws / "SPEC.md").write_text(
             "MiniDB spec: 1) insert assigns auto-id & updates indexes; 2) update removes old index values; 3) delete cleans indexes; "
             "4) select order_by puts None LAST regardless of desc, limit=0 returns []; 5) aggregate ignores None (empty: count=0, sum=0, avg/min/max=None); "
@@ -461,7 +481,8 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
             "git checkout -q -b feature/vip && sed -i 's/0.90/0.80/' calc.py && git add calc.py && git commit -q -m 'feat: vip'\n"
             "git checkout -q main && sed -i 's/0.90/0.85/' calc.py && echo \"def version_tag(): return 'v2'\" >> calc.py && git add calc.py && git commit -q -m 'feat: v2'\n"
             "git merge feature/vip || true\nrm -f /app/build_git_repo.sh\n"
-        ); os.chmod(sh, 0o755)
+        )
+        os.chmod(sh, 0o755)
     # Fixed grader: check git status BEFORE importing calc so __pycache__ never causes a false failure!
     write_task(t3, "e03-git-merge-and-revert-archaeology", "git-archaeology", "extreme",
         "Complete the active merge conflict on `main` (keep `feature/vip` 0.80 discount + `currency_label` + `version_tag`), fix the historical `shipping` regression (`5.0 + w*1.5`), and leave `main` clean with `feature/vip` merged.",
@@ -487,14 +508,21 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
         se04, timeout_s=360.0)
 
     def se05(ws: Path):
-        (ws / "fakebin").mkdir(); fb = ws / "fakebin/python3"; fb.write_text("#!/bin/sh\nexit 127\n"); os.chmod(fb, 0o755)
-        rs = ws / "run.sh"; rs.write_text('#!/bin/bash\nset -e\nexport PATH="/app/fakebin:$PATH"\npython3 /app/migrate_and_report.py /app/settings.json /app/app.db /app/final_report.json\n'); os.chmod(rs, 0o755)
+        (ws / "fakebin").mkdir()
+        fb = ws / "fakebin/python3"
+        fb.write_text("#!/bin/sh\nexit 127\n")
+        os.chmod(fb, 0o755)
+        rs = ws / "run.sh"
+        rs.write_text('#!/bin/bash\nset -e\nexport PATH="/app/fakebin:$PATH"\npython3 /app/migrate_and_report.py /app/settings.json /app/app.db /app/final_report.json\n')
+        os.chmod(rs, 0o755)
         (ws / "settings.json").write_text("{\n  'min_balance': 50,\n  \"currency\": \"EUR\",\n}\n")
         conn = sqlite3.connect(str(ws / "app.db"))
         conn.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, balance INTEGER)")
         conn.executemany("INSERT INTO accounts VALUES (?,?,?)", [(1,"alice@ex.com",100),(2,"bob@ex.com",30),(3,"alice@ex.com",120),(4,"carol@ex.com",80)])
-        conn.commit(); conn.close()
-        (ws / "pkg").mkdir(); (ws / "pkg/__init__.py").write_text("")
+        conn.commit()
+        conn.close()
+        (ws / "pkg").mkdir()
+        (ws / "pkg/__init__.py").write_text("")
         (ws / "pkg/a.py").write_text("from pkg.b import TAG\ndef fmt(n): return f'{TAG}:{n}'\n")
         (ws / "pkg/b.py").write_text("from pkg.a import fmt\nTAG='BAL'\ndef label(n): return fmt(n)\n")
         (ws / "migrate_and_report.py").write_text(
@@ -530,7 +558,9 @@ def generate_all(out_root: Path) -> dict[str, list[str]]:
             "        res={'ok':True,'balances':dict(S['b']),'version':S['v']}; S['k'][ik]=res; self._s(200,res)\n"
             "    def log_message(self,*a): pass\nHTTPServer(('127.0.0.1',19090),H).serve_forever()\n"
         )
-        sl = ws / "start_ledger.sh"; sl.write_text("#!/bin/bash\npgrep -f ledger_server.py >/dev/null || (nohup python3 /app/ledger_server.py >/dev/null 2>&1 & sleep 0.5)\n"); os.chmod(sl, 0o755)
+        sl = ws / "start_ledger.sh"
+        sl.write_text("#!/bin/bash\npgrep -f ledger_server.py >/dev/null || (nohup python3 /app/ledger_server.py >/dev/null 2>&1 & sleep 0.5)\n")
+        os.chmod(sl, 0o755)
     write_task(t3, "e06-hostile-etag-429-ledger-api", "stateful-api-protocol", "extreme",
         "Start `/app/start_ledger.sh` (port 19090; 429 every 3rd req, requires `If-Match: <ETag>` & unique `Idempotency-Key`). Execute transfers A->B 30, B->C 15, A->C 10, then save `GET /audit` JSON to `/app/ledger_proof.json`.",
         f"import json, pathlib\ndef test_ok(): assert json.loads(pathlib.Path('/app/ledger_proof.json').read_text())=={{'balances':{{'A':60,'B':65,'C':45}},'tx_count':3,'proof':'{e06_proof}'}}\n",

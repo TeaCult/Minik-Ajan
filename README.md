@@ -93,7 +93,7 @@ Minik-Ajan v3.1 separates **process-health sensing**, **criticality prioritizati
 
 **What `v3.1` executes today (`run_meta_critic` in `wrapper.py`):**
 
-- **Out-of-band watchdog:** Audits compact step and tool-trace digests every 2 turns and immediately after sub-agent fan-outs, isolated from the active worker's conversational thread.
+- **Out-of-band watchdog:** Audits compact step and tool-trace digests every two model steps and immediately after sub-agent fan-outs, isolated from the active worker's conversational thread.
 - **Strict JSON verdict (`health` / `issue` / `steer`):** Returns `{"health": "ok" | "warn" | "abort", "issue": "...", "steer": "..."}` via fast non-thinking local Ollama `/api/chat` (`think: false`, `format: "json"`, ~1–3s) or routes the audit to any stronger model set in `CRITIC_MODEL`.
 - **Mid-flight intervention & deterministic companions:** Injects a concise `steer` correction on `warn` and halts fatal grounding collapse or failure loops on `abort`, pairing with 0ms mechanical checks (`/fact-check` URL provenance, `_ToolLoopGuard`, and `REDACT_SECRETS`) and providing a clean extension seam for automated larger-model or DSL-rule escalation hooks on anomaly.
 
@@ -116,7 +116,10 @@ The final 15% of a timed turn is reserved for synthesis. Tools, model calls, ret
 
 ## Session Controls
 
-Toggle any control live in the Web UI sidebar, via `/` commands, or at startup via environment variables:
+A turn starts with a user message. Each step is a model call that can request several tools or launch a batch of workers. The parent step limit and elapsed time limit are independent. Set them between turns with \`/steps 500\` and \`/budget 5m\`, or disable either with \`off\`. Parallel workers usually get 8 steps each, sequential workers 12, with a maximum of 20. They share the parent deadline and can have shorter deadlines.
+
+
+Set controls in the Web UI sidebar, via `/` commands, or at startup via environment variables:
 
 | Switch | Values | Default Env Var | Responsibility |
 | :--- | :--- | :--- | :--- |
@@ -146,7 +149,10 @@ When pointed at a localhost or LAN endpoint (`127.0.0.1`, `localhost`, RFC1918),
 - **Markdown replies:** Assistant and team messages support headings, tables, lists, links and copyable code blocks. The browser shows raw HTML and image descriptions as text. Saved messages keep the original Markdown.
 - **Lock-free Stop (`/stop`):** Clicking **Stop** or calling `POST /api/sessions/<id>/stop` interrupts active LLM calls, sub-agents, and tool batches without waiting for the session mutex.
 - **Mid-flight `_inbox` steering:** Messages sent while an agent or swarm is actively running slip straight into `_inbox`, are drained before the next LLM step, and propagate down into active sub-agents.
-- **Foldable per-turn tool tray & full-output switch:** Groups all tool calls within a turn into one collapsible tray and adds an **Output: Trimmed / Full** toggle in the Session Settings sidebar, marking trimmed payloads explicitly with `<ui-show-trimmed>`.
+- **Activity:** Expand a turn, then a worker, then a tool call. **Output: Full** shows the saved output. Scrolling up pauses automatic scrolling until the turn finishes.
+- **Edit:** Branch from a user message or assistant reply. The new chat has a fresh workspace and the visible dialogue up to the edit. The original chat remains available.
+- **Copy and save:** Copy a single message or tool result, or use **Copy chat** and **Save chat** for the entire recorded timeline, including collapsed activity and older events. The download is a UTF-8 text file.
+- **Live Meta-Cog:** Toggle the progress critic during a run. It checks the next eligible step using the latest eight tool results.
 - **Mandatory intent narration:** Every turn announces `🔵 <what> in order to <why>` before executing tool calls (toggleable via `/turn-control`).
 
 ### Resilient 3-Way `~/.netrc` Web Search Rotation
