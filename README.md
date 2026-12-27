@@ -12,15 +12,16 @@
 </p>
 
 <p align="center">
-  <b>A single-agent coding &amp; research harness with optional swarm and review tools.</b><br/>
-  Built with <b>6th-Sense Meta-Cognition</b>, <b>Urgency-Criticality First</b> compression gates, a <b>&lt;90% Local GPU VRAM Governor</b>, and lock-free mid-flight steering.<br/>
-  Runs isolated Docker or folder sandboxes across cloud APIs (DeepSeek, DeepInfra, OpenRouter) and local GPU Ollama swarms.
+  <b>A personal research prototype for experimenting with coding agents, model routing and parallel research.</b><br/>
+  Pick a main model and a separate worker model for each chat. Run cloud APIs, local Ollama or the signed-in Codex and AGY CLIs.<br/>
+  Inspect tool calls, change review settings during a run and branch a conversation from an earlier message.
 </p>
 
 <p align="center">
   <a href="#why-minik-ajan">Why Minik-Ajan</a> •
   <a href="#engine-architecture">Architecture</a> •
   <a href="#6th-sense-meta-cognition--urgency-criticality-first">6th-Sense &amp; Urgency</a> •
+  <a href="#model-selection">Models</a> •
   <a href="#session-controls">Control Switches</a> •
   <a href="#gpu-vram-governor-live-steering--search">GPU &amp; Search</a> •
   <a href="#see-it-in-action">Showcase</a> •
@@ -37,9 +38,8 @@ Minik-Ajan starts with one agent, one workspace and one tool loop. Read the turn
 
 - **Inspectable control plane:** Read every loop guard, meta-cognitive check, budget gate, and compaction rule top-to-bottom without hunting across abstraction layers.
 - **Engine-level reliability:** Hard Python failed-tool and cycle loop breakers, fetch URL provenance checks, socket-closing cancellation, and a local `<90%` VRAM governor protect both cloud runs and consumer GPUs.
-- **Zero-penalty cloud compatibility:** Every v3.1 safety and steering subsystem toggles independently via `/` commands or environment variables, and local GPU heuristics auto-noop on cloud endpoints (`DeepSeek`, `DeepInfra`, `OpenRouter`).
-
-> **Türkçe Özet:** **Minik-Ajan**, ağır framework soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, **6. his meta-biliş (`/meta-cog`)**, **aciliyet-kritiklik önceliği (`/urgency`)**, **`<90%` GPU VRAM denetleyicisi** ve Web kontrol merkezini ayrı modüllerde sunar. Hem bulut API'leriyle (`DeepSeek-V4.1-Flash` vb.) hem de yerel GPU `Ollama` sürüleriyle doğrudan çalışır.
+- **Mixed-model experiments:** Keep a coordinator on DeepSeek Flash and delegate research to AGY, Codex or a local Ollama model. The model choices persist per chat.
+- **Reproducible conversations:** Expand each worker’s activity, copy the full transcript and branch from an edited message. The new chat starts with a fresh workspace.
 
 ---
 
@@ -123,6 +123,8 @@ Use the **Main model** and **Worker model** menus or type \`/model\` to list cho
 - \`/model codex sol\` or \`/model agy helium\` runs the corresponding signed-in CLI directly. Install the chosen CLI on the server's PATH. These one-shot calls receive the current task, a compact tool list and recent context. Minik-Ajan runs requested tools under the chat's permissions. Subscription limits still apply.
 - \`/model worker agy helium\` gives workers a separate model. Use \`/model worker inherit\` to follow the main selection and \`/model default\` to restore the configured main model. Set models between turns.
 
+Codex and AGY run directly in temporary directories with their existing sign-ins. Codex uses an ephemeral session with optional tools and bundled skills disabled. AGY uses a minimal agent profile with no tools. Minik-Ajan sends the current task and a bounded slice of recent context, then handles tool requests through its own permission checks. These integrations require the corresponding CLI on PATH.
+
 ## Session Controls
 
 A turn starts with a user message. Each step is a model call that can request several tools or launch a batch of workers. The parent step limit and elapsed time limit are independent. Set them between turns with \`/steps 500\` and \`/budget 5m\`, or disable either with \`off\`. Parallel workers usually get 8 steps each, sequential workers 12, with a maximum of 20. They share the parent deadline and can have shorter deadlines.
@@ -160,7 +162,7 @@ When pointed at a localhost or LAN endpoint (`127.0.0.1`, `localhost`, RFC1918),
 - **Mid-flight `_inbox` steering:** Messages sent while an agent or swarm is actively running slip straight into `_inbox`, are drained before the next LLM step, and propagate down into active sub-agents.
 - **Activity:** Expand a turn, then a worker, then a tool call. **Output: Full** shows the saved output. Scrolling up pauses automatic scrolling until the turn finishes.
 - **Edit:** Branch from a user message or assistant reply. The new chat has a fresh workspace and the visible dialogue up to the edit. The original chat remains available.
-- **Copy and save:** Copy a single message or tool result, or use **Copy chat** and **Save chat** for the entire recorded timeline, including collapsed activity and older events. The download is a UTF-8 text file.
+- **Copy and save:** Copy a single message or tool result, or use **Copy chat** and **Save chat** for the entire recorded timeline, including collapsed activity and older events. The download is a UTF-8 text file. Status messages and review warnings place Copy alongside the text.
 - **Live Meta-Cog:** Toggle the progress critic during a run. It checks the next eligible step using the latest eight tool results.
 - **Mandatory intent narration:** Every turn announces `🔵 <what> in order to <why>` before executing tool calls (toggleable via `/turn-control`).
 
@@ -290,6 +292,19 @@ python3 orchestrator.py --mode folder --workspace /path/to/your/repo
 
 The web server listens on loopback by default. Register the first owner locally before enabling LAN access. Existing accounts can sign in.
 
+#### Try a mixed-model run
+
+With a DeepInfra key configured and the AGY CLI signed in, enter these commands one at a time in a new chat.
+
+```text
+/model deepinfra deepseek-ai/DeepSeek-V4.1-Flash
+/model worker agy helium
+/swarm-research on
+/budget 5m
+```
+
+Ask the main agent to delegate a focused question to a read-only worker and summarize its answer. Expand **Activity** to inspect the worker’s model, messages and tool calls. The five-minute budget covers the whole turn. Each worker can have a shorter deadline.
+
 **Permissions** control when the agent asks. Auto runs ordinary commands and edits without prompts. Ask prompts for commands. Strict also prompts for each file mutation. Skill downloads and sudo have their own approval gates. Plan mode remains read-only.
 
 **Filesystem access** controls where tools run. New sessions start with Workspace only. In Folder mode, install bubblewrap (bwrap) on Linux for isolated commands with read-only system tools, private temporary storage and a writable project. Docker commands use only the project mount and the container filesystem. Both modes allow network access. If isolation fails, command execution fails closed.
@@ -331,6 +346,7 @@ MINIK_PORT=8090 \
 | [wrapper.py](wrapper.py) | Session state, turn loop, tool batch execution, cancellation and budget handling |
 | [simple_robust_tools.py](simple_robust_tools.py) | Tool registry, permissions, workspace execution, file operations, search and skills |
 | [llm.py](internal_tools/llm.py) | OpenAI-compatible model client, cancellation, retries and Ollama synthesis |
+| [models.py](internal_tools/models.py) | Model discovery, selection and direct one-shot calls to Codex and AGY |
 | [turn.py](internal_tools/turn.py) | Tool call parsing, context compaction, loop detection, progress and syntax checks |
 | [commands.py](internal_tools/commands.py) | Slash commands, learning and packaging |
 | [swarm.py](internal_tools/swarm.py) | Optional workers, parallel dispatch and teamwork |
