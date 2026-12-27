@@ -190,9 +190,9 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         <div id="ctxInfo" style="font-size:10.5px;color:var(--mut);margin-top:2px">0 / 25,000 tok</div>
       </div>
       <div>
-        <span class="set-label">Max Steps per Turn (stops & reports)</span>
+        <span class="set-label">Max Steps per Turn (3 or more, or off)</span>
         <div style="display:flex;gap:5px">
-          <input id="maxStepsInput" type="number" min="3" max="200" step="5" value="25">
+          <input id="maxStepsInput" value="25" placeholder="25 or off">
           <button class="btn" id="btnSetSteps">Set</button>
         </div>
       </div>
@@ -482,7 +482,7 @@ function renderEvent(ev, record = true) {
 
 function renderSlashBar(skills) {
   const bar = $('slashBar'); bar.replaceChildren();
-  const cmds = ['/stop', '/gpu ', '/meta-cog ', '/fact-check ', '/urgency ', '/budget ', '/swarm-research ', '/turn-control ', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/access ', '/teamwork ', '/limit '];
+  const cmds = ['/stop', '/gpu ', '/meta-cog ', '/fact-check ', '/urgency ', '/budget ', '/steps ', '/swarm-research ', '/turn-control ', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/access ', '/teamwork ', '/limit '];
   (skills || []).filter(s => s !== 'fact-check' && s !== 'swarm-research').forEach(s => cmds.push('/' + s));
   cmds.forEach(c => {
     const b = mk('button', 'chip', c.trim());
@@ -523,7 +523,7 @@ function renderState(st) {
   $('accessNote').textContent = st.execution_mode === 'docker' ? 'Commands stay in Docker.' :
     st.access_scope === 'host' ? 'Commands can access all files available to your account.' : 'Commands stay in the workspace.';
   if (document.activeElement !== $('ctxLimitInput')) $('ctxLimitInput').value = lim;
-  if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps || 25;
+  if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps === 0 ? 'off' : (st.max_steps ?? 25);
   if (document.activeElement !== $('budgetInput')) $('budgetInput').value = st.budget_enabled === false ? 'off' : (st.budget_override_s || 'auto');
   if (st.swarm_mode) $('swarmSel').value = st.swarm_mode;
   for (const [id, key, label] of switches) {
@@ -663,7 +663,13 @@ async function sendText(txt) {
   const response = await api(`/api/sessions/${activeId}/send`, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})
   });
-  if (response.status === 409) $('accessNote').textContent = 'Stop the active turn before changing permissions.';
+  if (response.status === 409) {
+    if (/^\/(steps|budget)\b/i.test(text)) {
+      $('feed').append(mk('div', 'msg system', 'Set the turn limits after the current turn finishes or is stopped.'));
+    } else {
+      $('accessNote').textContent = 'Stop the active turn before changing permissions.';
+    }
+  }
   if (text.startsWith('/remember') || text.startsWith('/forget')) setTimeout(loadMemory, 500);
   setTimeout(syncMeta, 400);
 }
@@ -677,7 +683,7 @@ async function createChat() {
       permission_policy: $('permSel').value || 'auto',
       access_scope: 'workspace',
       context_limit_tokens: Number($('ctxLimitInput').value) || 25000,
-      max_steps: Number($('maxStepsInput').value) || 25
+      max_steps: $('maxStepsInput').value.trim() || 25
     })
   });
   const st = await r.json();

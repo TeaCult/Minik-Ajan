@@ -360,7 +360,7 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | /access [workspace\|ask\|host] | Set filesystem scope for the session and its workers |
 | `/teamwork <goal>` | Run coordinated `Researcher (read-only) -> Builder -> Reviewer (read-only)` pipeline |
 | `/compact` / `/limit <tokens>` | Manual compaction or live auto-compact context ceiling (`2,000`–`250,000` tokens) |
-| `/steps <3..200>` / `/verify [on\|off]` | Adjust max steps per turn or final goal double-check |
+| `/steps <number >= 3\|off>` / `/verify [on\|off]` | Set the parent turn step limit (default 25), disable it with off, or toggle final goal double-check |
 | /gpu [on\|off] | Toggle resource monitoring and GPU-based limits |
 | `/remember <note>` / `/memory` / `/forget <kw>` | Manage persistent per-user `MEMORY.md` across sessions |
 | `/learn <name> [notes]` / `/<skill>` | Distill session lessons into `SKILLS/<name>/SKILL.md` or pin any installed skill |

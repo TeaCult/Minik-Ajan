@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from itertools import count
 import os
 import queue
 import re
@@ -362,7 +363,7 @@ class AgentSession:
         "permission_policy": ("auto", "ask", "strict"), "access_scope": ACCESS_MODES,
     }
     _LIMITS = {
-        "max_steps": (3, 200), "context_limit_tokens": (2000, 250_000),
+        "context_limit_tokens": (2000, 250_000),
         "classic_budget_s": (5, 3600), "swarm_budget_s": (15, 3600),
     }
 
@@ -370,7 +371,17 @@ class AgentSession:
     def _saved_flags(cls):
         return [attr for attr, _ in cls._SWITCHES.values() if attr != "swarm_mode"] + ["budget_enabled"]
 
+    @staticmethod
+    def parse_max_steps(value: str | int) -> int:
+        """Zero disables the parent turn's step limit, independently of its timer."""
+        if str(value).strip().lower() == "off":
+            return 0
+        steps = int(value)
+        return max(3, steps) if steps else 0
+
     def _restore_limits(self, state: dict) -> None:
+        if state.get("max_steps") is not None:
+            self.max_steps = self.parse_max_steps(state["max_steps"])
         for name, (low, high) in self._LIMITS.items():
             if state.get(name):
                 setattr(self, name, max(low, min(high, int(state[name]))))
@@ -979,7 +990,8 @@ class AgentSession:
         return "completed", content or "Done."
 
     def _run_steps(self, turn: _Turn, workmem_chars: int | None) -> tuple[str, str]:
-        for step in range(1, self.max_steps + 1):
+        steps = range(1, self.max_steps + 1) if self.max_steps else count(1)
+        for step in steps:
             max_tokens = self._prepare_step(turn, step, workmem_chars)
             completion = self._model_step(turn, step, max_tokens)
             if completion:

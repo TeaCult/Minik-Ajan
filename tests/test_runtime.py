@@ -235,6 +235,19 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
         self.assertTrue(result["tool_trace"][0]["error"])
         self.assertIn("Unknown tool", session.messages[-2]["content"])
 
+    def test_step_limit_above_200_and_off_survive_reload(self):
+        session = self.session(execution_mode="folder", double_check=False)
+        session.send("/steps 500")
+        self.assertEqual(self.session().max_steps, 500)
+        session.send("/steps off")
+        restored = self.session()
+        self.assertEqual(restored.max_steps, 0)
+        self.assertTrue(restored.budget_enabled)
+        with patch("wrapper.call_llm", side_effect=[reply("", tool("list")), reply("done")]):
+            self.assertEqual(restored.send("inspect")["status"], "completed")
+        restored.send("/steps 25")
+        self.assertEqual(self.session().max_steps, 25)
+
     def test_max_steps_preserves_last_reply(self):
         session = self.session(execution_mode="folder", max_steps=1)
         with patch("wrapper.call_llm", return_value=reply("", tool("list"))):

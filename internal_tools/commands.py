@@ -152,21 +152,29 @@ def _budget(session: AgentSession, value: str) -> dict:
     return session._slash(f"Wall-clock budget set to **{_budget_label(session)}**.")
 
 
-def _limit(session: AgentSession, cmd: str, value: str) -> dict:
-    attr = "max_steps" if cmd == "steps" else "context_limit_tokens"
-    low, high = session._LIMITS[attr]
+def _steps(session: AgentSession, value: str) -> dict:
     if value:
-        if cmd == "limit":
-            value = value.replace(",", "").lower().replace("k", "000")
         try:
-            number = int(value)
+            session.max_steps = session.parse_max_steps(value)
         except ValueError:
-            return session._slash(f"Usage: /{cmd} <{low}..{high}>")
-        setattr(session, attr, max(low, min(high, number)))
+            return session._slash("Usage: /steps <number >= 3|off>")
         session._save_state()
-    current = getattr(session, attr)
-    label = f"Max steps per turn: **{current}**" if cmd == "steps" else f"Auto-compact limit: **{current:,} tokens** (~{current*4:,} chars)"
-    return session._slash(f"{label}. Set with /{cmd} <{low}..{high}>.")
+    label = session.max_steps or "OFF"
+    return session._slash(f"Max steps per turn: **{label}**. Set with /steps <number >= 3|off>.")
+
+
+def _limit(session: AgentSession, value: str) -> dict:
+    low, high = session._LIMITS["context_limit_tokens"]
+    if value:
+        try:
+            number = int(value.replace(",", "").lower().replace("k", "000"))
+        except ValueError:
+            return session._slash(f"Usage: /limit <{low}..{high}>")
+        session.context_limit_tokens = max(low, min(high, number))
+        session._save_state()
+    current = session.context_limit_tokens
+    label = f"Auto-compact limit: **{current:,} tokens** (~{current*4:,} chars)"
+    return session._slash(f"{label}. Set with /limit <{low}..{high}>.")
 
 
 def _runtime_mode(session: AgentSession, cmd: str) -> dict:
@@ -279,6 +287,8 @@ def handle_slash_command(session: AgentSession, raw: str) -> tuple[bool, dict[st
         return True, _runtime_mode(session, cmd)
     if cmd in ("permissions", "access"):
         return True, _permission(session, cmd, rest)
-    if cmd in ("steps", "limit"):
-        return True, _limit(session, cmd, rest)
+    if cmd == "steps":
+        return True, _steps(session, rest)
+    if cmd == "limit":
+        return True, _limit(session, rest)
     return True, _skill(session, cmd, rest)

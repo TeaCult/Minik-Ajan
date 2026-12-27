@@ -279,7 +279,7 @@ def _create_session(username: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise PolicyError("Invalid access scope.")
     try:
         ctx_lim = max(2000, min(250_000, int(payload.get("context_limit_tokens") or 25_000)))
-        m_steps = max(3, min(200, int(payload.get("max_steps") or 25)))
+        m_steps = AgentSession.parse_max_steps(payload.get("max_steps", 25))
     except (TypeError, ValueError, OverflowError) as exc:
         raise PolicyError("Invalid context or step limit.") from exc
     sess = _open_session(
@@ -388,7 +388,7 @@ def _queue_turn(key: str, sess: AgentSession, text: str) -> dict[str, bool] | No
         if key in _STOPPING or _SESSIONS.get(key) is not sess:
             return None
         if key in _WORKERS:
-            if text.split(maxsplit=1)[0].lower() in ("/access", "/permissions", "/docker", "/folder"):
+            if text.split(maxsplit=1)[0].lower() in ("/access", "/permissions", "/docker", "/folder", "/steps", "/budget"):
                 return {"ok": False, "busy": True}
             sess.enqueue_user_message(text)
             return {"ok": True, "injected": True}
