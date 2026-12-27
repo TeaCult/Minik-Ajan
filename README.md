@@ -33,10 +33,10 @@
 
 ## Why Minik-Ajan?
 
-Most agent frameworks bury tool execution, context compaction, and multi-agent coordination behind deep plugin hierarchies that are hard to audit and fragile under local or budget-constrained models. **Minik-Ajan** keeps the entire autonomous runtime—control plane, dual-mode Docker/Folder sandbox, parallel swarm runner, interactive CLI, and stdlib Web Control Center—inside **4 readable Python files (~5,323 LOC, stdlib + `requests` + `PyYAML`)**.
+Most agent frameworks bury tool execution, context compaction, and multi-agent coordination behind deep plugin hierarchies that are hard to audit and fragile under local or budget-constrained models. **Minik-Ajan** keeps the entire autonomous runtime—control plane, dual-mode Docker/Folder sandbox, parallel swarm runner, interactive CLI, and stdlib Web Control Center—inside **4 readable Python files (5,860 LOC, stdlib + requests, PyYAML and Beautiful Soup)**.
 
 - **Inspectable control plane:** Read every loop guard, meta-cognitive check, budget gate, and compaction rule top-to-bottom without hunting across abstraction layers.
-- **Engine-level reliability:** Hard Python failed-tool and cycle loop breakers, 0ms URL provenance verification, socket-closing cancellation, and a local `<90%` VRAM governor protect both cloud runs and consumer GPUs.
+- **Engine-level reliability:** Hard Python failed-tool and cycle loop breakers, fetch URL provenance checks, socket-closing cancellation, and a local `<90%` VRAM governor protect both cloud runs and consumer GPUs.
 - **Zero-penalty cloud compatibility:** Every v3.1 safety and steering subsystem toggles independently via `/` commands or environment variables, and local GPU heuristics auto-noop on cloud endpoints (`DeepSeek`, `DeepInfra`, `OpenRouter`).
 
 > **Türkçe Özet:** **Minik-Ajan**, ağır framework soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, **6. his meta-biliş (`/meta-cog`)**, **aciliyet-kritiklik önceliği (`/urgency`)**, **`<90%` GPU VRAM denetleyicisi** ve Web kontrol merkezini yalnızca **4 sade Python dosyasında** sunar. Hem bulut API'leriyle (`DeepSeek-V4.1-Flash` vb.) hem de yerel GPU `Ollama` sürüleriyle doğrudan çalışır.
@@ -56,7 +56,7 @@ flowchart LR
         LOOP["ReAct Execution Loop<br/>+ Mid-Flight _inbox Drain"]
         MC["6th-Sense Meta-Cog<br/>Jev JSON Watchdog"]
         UG["Urgency & Budget<br/>45% / 20% / 0% Gates"]
-        FC["Fact-Check Guard<br/>0ms URL Provenance"]
+        FC["Fact-Check Guard<br/>Fetch URL Guard"]
         TC["Turn Control<br/>Loop Breaker + Intent"]
         SW["Swarm Fan-Out<br/>ThreadPoolExecutor"]
         LOOP --- MC
@@ -103,10 +103,12 @@ Minik-Ajan v3.1 separates **process-health sensing**, **criticality prioritizati
 
 | Mode Combination | Runtime Behavior |
 | :--- | :--- |
-| `/urgency on` + `/budget <sec\|auto>` | Injects the critical-facts-first policy and activates three progressive gates as remaining time drops: **Gate 1 (`<=45%`)** tightens reasoning and caps output to `2,560` tokens; **Gate 2 (`<=20%`)** stops new searches/workers and caps output to `2,048` tokens; **Gate 3 (`0%`)** triggers flattened-evidence final synthesis (`think: false`, `max_attempts=1`). |
+| `/urgency on` + `/budget <sec\|auto>` | Injects the critical-facts-first policy and activates three progressive gates as remaining time drops: **Gate 1 (`<=45%`)** tightens reasoning and caps output to `2,560` tokens; **Gate 2 (`<=20%`)** asks the model to stop new searches/workers and caps output to `2,048` tokens; **Gate 3 (`<=15%`)** reserves time for final synthesis. Local Ollama uses think: false. The fallback makes one API attempt. |
 | `/urgency on` + `/budget off` | Keeps the critical-facts-first system policy active and caps per-step generation to `2,560` tokens without enforcing a hard clock timeout. |
-| `/urgency off` + `/budget <sec\|auto>` | Disables early `45%` / `20%` compression nudges while retaining the hard wall-clock ceiling and socket-closing cancellation at `0%`. |
+| `/urgency off` + `/budget <sec\|auto>` | Disables early `45%` / `20%` compression nudges while retaining the synthesis reserve and wall-clock deadline. |
 | `/urgency off` + `/budget off` | Fully unconstrained wall-clock execution; **Stop** (`/stop`) and the `<90%` local VRAM ceiling always remain active. |
+
+The final 15% of a timed turn is reserved for synthesis. Tools, model calls, retries, verification and subagents share the turn deadline. At expiry the agent returns available evidence without starting another model call.
 
 > **Why socket-closing HTTP matters:** Abandoning a blocked `requests.post` thread leaves the underlying TCP socket open, causing local Ollama servers to keep burning GPU slots on dead calls. Minik-Ajan routes cancelable LLM calls through a custom `http.client` transport (`_post_json_cancelable`) that closes the raw socket within ~200ms on Stop or deadline expiry so Ollama immediately logs `cancel task` and frees all GPU slots.
 
@@ -119,7 +121,7 @@ Toggle any control live in the Web UI sidebar, via `/` commands, or at startup v
 | Switch | Values | Default Env Var | Responsibility |
 | :--- | :--- | :--- | :--- |
 | `/meta-cog` | `on \| off` | `MINIK_META_COG=1` | 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + mid-flight `steer`). |
-| `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=1` | 0ms mechanical URL provenance guard (blocks invented URLs not observed in tool outputs) + pins `SKILLS/fact-check/SKILL.md`. |
+| `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=1` | Checks proposed web_fetch_txt URLs against known sources when available, with RSS and prefix exceptions + pins `SKILLS/fact-check/SKILL.md`. |
 | `/urgency` | `on \| off` | `MINIK_URGENCY=1` | Critical-info-first ordering, `2,560`-token cap, and `45% / 20% / 0%` compression gates when paired with `/budget`. |
 | `/budget` | `<sec> \| auto \| off` | `MINIK_DEFAULT_BUDGET=1` (`30s` / `120s`) | Independent wall-clock deadline (`MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S`) enforced down to HTTP socket cancellation. |
 | `/swarm-research` | `on \| auto \| off` | `MINIK_SWARM_MODE=auto` | Parallel `ThreadPoolExecutor` sub-agent fan-out (`auto` activates when 2+ sub-agents run; `on` pins `SKILLS/swarm-research/SKILL.md`). |
@@ -141,7 +143,7 @@ When pointed at a localhost or LAN endpoint (`127.0.0.1`, `localhost`, RFC1918),
 
 - **Lock-free Stop (`/stop`):** Clicking **Stop** or calling `POST /api/sessions/<id>/stop` interrupts active LLM calls, sub-agents, and tool batches without waiting for the session mutex.
 - **Mid-flight `_inbox` steering:** Messages sent while an agent or swarm is actively running slip straight into `_inbox`, are drained before the next LLM step, and propagate down into active sub-agents.
-- **Foldable per-turn tool tray & full-output switch:** Groups all tool calls within a turn into one collapsible tray and adds an **Output: Trimmed / Full** toggle in the header, marking trimmed payloads explicitly with `<ui-show-trimmed>`.
+- **Foldable per-turn tool tray & full-output switch:** Groups all tool calls within a turn into one collapsible tray and adds an **Output: Trimmed / Full** toggle in the Session Settings sidebar, marking trimmed payloads explicitly with `<ui-show-trimmed>`.
 - **Mandatory intent narration:** Every turn announces `🔵 <what> in order to <why>` before executing tool calls (toggleable via `/turn-control`).
 
 ### Resilient 3-Way `~/.netrc` Web Search Rotation
@@ -201,7 +203,7 @@ Measured on an unconstrained 4-worker parallel news cross-check swarm (`OLLAMA_N
 | **Total Wall Time & Tokens** | `374s` · `185.6K` total tokens (`48.2K` completion) · `$0.00` local cost |
 | **Peak GPU VRAM** | `6.85 GB / 17.16 GB` (`39.9%`, governed well below `90%` ceiling) |
 | **6th-Sense `/meta-cog`** | 2 Jev JSON audits (`1.47s`, `2.52s`, both `[OK]`) |
-| **0ms `/fact-check` Guard** | Blocked unverified URL claim automatically before final synthesis |
+| **`/fact-check` Guard** | Screens fetch URLs before tool execution. Final answer claims require a separate check. |
 | **Socket Cancellation Check** | Stop / deadline hangup verified in `1.20s` (`Ollama cancel task` -> `all slots are idle`) |
 
 ---
@@ -214,9 +216,9 @@ On a 20-task fixed-model pure-harness evaluation (`deepseek-ai/DeepSeek-V4.1-Fla
 
 | Harness | Passed | Exceptions | Total Tokens | Total Cost |
 | :--- | :---: | :---: | ---: | ---: |
-| **`minik-ajan-v3`** | **20 / 20** | **0** | 519K | **$0.025** |
-| `terminus-2` | 20 / 20 | 0 | 486K | — |
-| `opencode` | 15 / 20 | 13 | 824K | — |
+| **`minik-ajan-v3`** | **20 / 20** | **0** | 493,281 | **$0.02417** |
+| `terminus-2` | 20 / 20 | 0 | 459,876 | — |
+| `opencode` | 15 / 20 | 13 | 739,669 | — |
 
 *(20 synthetic harness tasks evaluate architectural efficiency and reliability rather than full leaderboard standing; on a 5-task official Terminal-Bench 2.0 pilot, `minik-ajan-v3` passed `4/5` for `$0.045` total. Full per-task tables and the reproducible Harbor generator live in [`BENCHMARKS.md`](BENCHMARKS.md).)*
 
@@ -264,9 +266,27 @@ python3 server.py
 # Interactive CLI in Docker mode (default — mounts only /workspace, host keys never enter container)
 python3 orchestrator.py --mode docker
 
-# Interactive CLI in zero-Docker Folder mode
+# Explicit host execution in Folder mode
 python3 orchestrator.py --mode folder --workspace /path/to/your/repo
 ```
+
+The web server listens on loopback by default. Register the first owner locally before enabling LAN access. Existing accounts can sign in.
+
+**Permissions** control when the agent asks. Auto runs ordinary commands and edits without prompts. Ask prompts for commands. Strict also prompts for each file mutation. Skill downloads and sudo have their own approval gates. Plan mode remains read-only.
+
+**Filesystem access** controls where tools run. New sessions start with Workspace only. In Folder mode, install bubblewrap (bwrap) on Linux for isolated commands with read-only system tools, private temporary storage and a writable project. Docker commands use only the project mount and the container filesystem. Both modes allow network access. If isolation fails, command execution fails closed.
+
+Use /access ask for individual outside file requests. Choose /access host for outside paths and unrestricted Folder commands under your account. Full host access is for trusted projects and gives commands access to your personal files. The Web UI exposes these settings alongside /permissions. Changes persist per session and apply to sub-agents. Switch back with /access workspace.
+
+For a hands-off project demo, use **Auto** with **Workspace only**. For trusted host commands, select **Folder** and **Full host access**. Web approvals use a per-session queue. Passwords for direct sudo commands go to sudo over stdin. Skill downloads check the source and every redirect. Regular file reads are limited to 5 MiB. Public web fetches check each destination and limit responses to 2 MiB. Full host access permits local web endpoints.
+
+Choose **Fresh workspace** for a new per-chat directory. To offer existing projects, set `MINIK_ALLOWED_WORKSPACE_ROOTS` to their absolute paths separated by the platform path separator and restart the server.
+
+```bash
+MINIK_ALLOWED_WORKSPACE_ROOTS=/path/to/project:/path/to/second-project python3 server.py
+```
+
+The UI lists approved projects after sign-in. Older chats using external projects require the same approval. Both Docker and Folder mode support these choices. For trusted LAN access set `MINIK_ALLOW_LAN=1` and `MINIK_HOST` to the desired IPv4 address.
 
 ### 4. Running Against Local GPU Ollama (Parallel Swarms)
 
@@ -290,10 +310,10 @@ MINIK_PORT=8090 \
 
 | File | LOC | Responsibility |
 | :--- | ---: | :--- |
-| [`simple_robust_tools.py`](simple_robust_tools.py) | 1,609 | Dual-mode `ToolRuntime` (`docker` / `folder`), Codex navigation (`file_outline`, `grep_search`, `read_range`, `find_files`, `git_diff`), SHA-256 read-before-edit locks, `SkillRegistry`, 3-way `~/.netrc` web search & XML RSS parser, outbound secret redaction |
-| [`wrapper.py`](wrapper.py) | 2,484 | `AgentSession`, socket-closing `_post_json_cancelable`, 6th-sense `/meta-cog` watchdog, `/urgency` + `/budget` gates, `/fact-check` URL guard, `_LocalResourceGovernor`, `_ToolLoopGuard`, parallel `ThreadPoolExecutor` swarm & `/teamwork`, unified `/` slash router |
-| [`server.py`](server.py) | 1,134 | Python 3.14-safe stdlib HTTP/SSE server, salted PBKDF2-HMAC-SHA256 local auth, per-user `MEMORY.md`, lock-free `/api/sessions/<id>/stop`, embedded Web Control Center |
-| [`orchestrator.py`](orchestrator.py) | 96 | Lean interactive TTY CLI front-end decoupled from `wrapper.py` and `server.py` |
+| [`simple_robust_tools.py`](simple_robust_tools.py) | 1,879 | Dual-mode `ToolRuntime` (`docker` / `folder`), Codex navigation (`file_outline`, `grep_search`, `read_range`, `find_files`, `git_diff`), SHA-256 read-before-edit locks, `SkillRegistry`, 3-way `~/.netrc` web search & XML RSS parser, outbound secret redaction |
+| [`wrapper.py`](wrapper.py) | 2,485 | `AgentSession`, socket-closing `_post_json_cancelable`, 6th-sense `/meta-cog` watchdog, `/urgency` + `/budget` gates, `/fact-check` URL guard, `_LocalResourceGovernor`, `_ToolLoopGuard`, parallel `ThreadPoolExecutor` swarm & `/teamwork`, unified `/` slash router |
+| [`server.py`](server.py) | 1,404 | Python 3.14-safe stdlib HTTP/SSE server, salted PBKDF2-HMAC-SHA256 local auth, per-user `MEMORY.md`, cancellable sessions, embedded Web Control Center |
+| [`orchestrator.py`](orchestrator.py) | 92 | Lean interactive TTY CLI front-end decoupled from `wrapper.py` and `server.py` |
 
 Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-research`, and `fact-check` (plus dynamic `/learn <name>` skill distillation).
 
@@ -307,15 +327,16 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | Command | Action |
 | :--- | :--- |
 | `/meta-cog [on\|off]` | Toggle 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + `steer`) |
-| `/fact-check [on\|off\|<claim>]` | Toggle 0ms URL provenance guard & `fact-check` skill (or run a check immediately) |
+| `/fact-check [on\|off\|<claim>]` | Toggle the fetch URL guard and `fact-check` skill (or run a check immediately) |
 | `/urgency [on\|off]` | Toggle critical-info-first policy and `45% / 20% / 0%` compression gates |
 | `/budget [<sec>\|auto\|off]` | Set wall-clock deadline (`30s` classic / `120s` swarm defaults, custom seconds/minutes, or `off`) |
 | `/swarm-research [on\|auto\|off]` | Control parallel `ThreadPoolExecutor` fan-out & `swarm-research` playbook |
 | `/turn-control [on\|off]` | Toggle hard failed-tool/cycle loop breaker & mandatory `🔵 <what> in order to <why>` narration |
 | `/stop` (`/cancel`, `/abort`) | Lock-free immediate stop interrupting active LLM sockets and sub-agents |
 | `/plan` / `/edit` | Mechanically block edits & shell (`plan`) or restore full execution (`edit`) |
-| `/docker` / `/folder` | Switch between isolated Docker container mode and zero-Docker folder mode |
+| `/docker` / `/folder` | Switch between isolated Docker container mode and Folder mode with Linux bubblewrap or explicit host access |
 | `/permissions [auto\|ask\|strict]` | Set live approval policy inherited by all spawned sub-agents |
+| /access [workspace\|ask\|host] | Set filesystem scope for the session and its workers |
 | `/teamwork <goal>` | Run coordinated `Researcher (read-only) -> Builder -> Reviewer (read-only)` pipeline |
 | `/compact` / `/limit <tokens>` | Manual compaction or live auto-compact context ceiling (`2,000`–`250,000` tokens) |
 | `/steps <3..200>` / `/verify [on\|off]` | Adjust max steps per turn or final goal double-check |
@@ -333,14 +354,20 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--workspace <PATH>` | `AGENT_RUNS/<id>` | Target folder or Git repository |
+| `--workspace <PATH>` | `AGENT_RUNS/<id>` | Target folder or Git repository. The wrapper defaults to AGENT_WORK_DIR or the current directory. |
 | `--mode <docker\|folder>` | `AGENT_EXEC_MODE` (`docker`) | Execution runtime |
 | `--agent-mode <edit\|plan>` | `edit` | Initial read/write or mechanical read-only mode |
 | `--permission <auto\|ask\|strict>` | `AGENT_PERMISSION_POLICY` (`auto`) | Tool approval policy inherited by sub-agents |
+| --access <workspace\|ask\|host> | workspace | Filesystem scope for new sessions. Resumes retain their setting unless overridden. |
 | `--provider <NAME>` / `--model <ID>` | Auto-detected | Override provider (`deepseek`, `deepinfra`, `openrouter`) and model |
-| `--task <TEXT>` / `--once` | — | Run an initial prompt and optionally exit |
+| --task <TEXT> | — | Run an initial prompt. |
 | `--max-steps <N>` | `MAX_STEPS` (`25`) | Maximum agent steps per turn |
-| `--session-id <ID>` | Generated | Resume an existing session under `SESSIONS/` |
+| --session-id <ID> | Generated | Session identifier. The orchestrator resumes under SESSIONS/. |
+| --once | Off | Orchestrator only. Exit after the initial task. |
+| --session-dir <PATH> | Unset | Wrapper only. Store or resume a session in the specified directory. |
+| --task-file <PATH> | Unset | Wrapper only. Read a prompt from a file. |
+| --json-out <PATH> | Unset | Wrapper only. Save the result as JSON. |
+| --keep-container | Off | Wrapper only. Keep the Docker container after the turn. |
 
 #### Key Environment Variables
 
@@ -353,15 +380,18 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | `MINIK_DEFAULT_BUDGET`, `MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S` | `1`, `30`, `120` | Default wall-clock budget enablement and classic/swarm seconds |
 | `MINIK_SWARM_MODE`, `MINIK_MAX_PARALLEL_WORKERS` | `auto`, `6` | Swarm trigger mode (`on \| auto \| off`) and hard worker cap (`1..12`) |
 | `MINIK_SEARCH_GLOBAL_INTERVAL_S`, `MINIK_DDG_MIN_INTERVAL_S`, `MINIK_DDG_COOLDOWN_S` | `0.5`, `2.0`, `60.0` | Cross-worker search throttle and DuckDuckGo rate/circuit-breaker tuning |
+| `ALLOW_FOLDER_FALLBACK` | `0` | Set to `1` to explicitly allow host execution when Docker is unavailable or fails to start. |
 | `AGENT_EXEC_MODE`, `MINIK_DOCKER_IMAGE`, `MINIK_DOCKER_MEM`, `MINIK_DOCKER_CPUS` | `docker`, `python:3.12-slim`, `2g`, `2` | Sandbox mode and container resource limits |
 | `REDACT_SECRETS`, `STRICT_READ_BEFORE_EDIT`, `AGENT_LANG` | `1`, `1`, `auto` | Outbound secret scrubbing, SHA-256 edit locks, and response language (`auto \| en \| tr`) |
-| `MINIK_HOST`, `MINIK_PORT` | `0.0.0.0`, `8080` | Bind address and port for `server.py` |
+| `MINIK_HOST`, `MINIK_PORT` | `127.0.0.1`, `8080` | IPv4 bind address and port for `server.py` |
+| `MINIK_ALLOW_LAN` | `0` | Set to `1` to permit non-loopback binding |
+| `MINIK_ALLOWED_WORKSPACE_ROOTS` | Empty | Existing project directories available in the web UI |
 
 #### Web Server Endpoints (`server.py`)
 
-- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/me`
+- `GET /api/auth/status`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/me`
 - `GET /api/sessions`, `POST /api/sessions`, `GET /api/sessions/<id>`, `DELETE /api/sessions/<id>`
-- `POST /api/sessions/<id>/send`, `POST /api/sessions/<id>/stop`, `POST /api/sessions/<id>/permission`
+- `POST /api/sessions/<id>/send`, `POST /api/sessions/<id>/stop`, `POST /api/sessions/<id>/permission (id, allow, optional sudo_password)`
 - `GET /api/sessions/<id>/stream` (SSE), `GET /api/sessions/<id>/payload`
 - `GET /api/memory`, `PUT /api/memory`
 

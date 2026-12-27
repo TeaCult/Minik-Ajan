@@ -6,7 +6,7 @@ Ultra-lean monolithic CLI front-end cleanly decoupled from wrapper.py & server.p
   - Secondary Folder-contained mode (--mode folder) with zero Docker dependency
   - Interactive multi-turn REPL supporting all /commands:
       /plan, /edit, /docker, /folder, /compact, /new, /learn, /<skill>, /permissions, /teamwork, /status, /help
-  - Background permission prompt watcher for PERMISSION_REQUEST.json when in ask/strict mode
+  - Interactive permission prompts and /access workspace|ask|host
 """
 
 from __future__ import annotations
@@ -21,20 +21,15 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from wrapper import AgentSession  # noqa: E402
+from wrapper import AgentSession, add_session_options  # noqa: E402
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Minik-Ajan v3 — Lean Autonomous CLI (Default: Docker Mode)")
     parser.add_argument("--workspace", default="", help="Target folder/Git repo (defaults to isolated AGENT_RUNS/<id>).")
-    parser.add_argument("--mode", choices=["docker", "folder"], default=os.getenv("AGENT_EXEC_MODE", "docker"), help="Execution mode (default: docker).")
-    parser.add_argument("--agent-mode", choices=["edit", "plan"], default="edit", help="Start in edit or read-only plan mode.")
-    parser.add_argument("--permission", choices=["auto", "ask", "strict"], default=os.getenv("AGENT_PERMISSION_POLICY", "auto"))
-    parser.add_argument("--provider", default="", help="LLM provider: deepseek, deepinfra, or openrouter.")
-    parser.add_argument("--model", default="", help="Model slug override.")
+    add_session_options(parser)
     parser.add_argument("--task", default="", help="Optional initial task/prompt.")
     parser.add_argument("--once", action="store_true", help="Exit after executing --task.")
-    parser.add_argument("--max-steps", type=int, default=int(os.getenv("MAX_STEPS", "25")))
     parser.add_argument("--session-id", default="", help="Resume an existing session ID under SESSIONS/.")
     args = parser.parse_args()
 
@@ -56,6 +51,7 @@ def main() -> None:
         execution_mode=args.mode,
         agent_mode=args.agent_mode,
         permission_policy=args.permission,
+        access_scope=args.access,
         provider=args.provider,
         model=args.model,
         max_steps=args.max_steps,
@@ -77,7 +73,7 @@ def main() -> None:
                 return
 
         while True:
-            badge = f"[{sess.runtime.execution_mode}:{sess.runtime.agent_mode}:{sess.runtime.permission_policy}]"
+            badge = f"[{sess.runtime.execution_mode}:{sess.runtime.agent_mode}:{sess.runtime.permission_policy}:{sess.runtime.access_scope}]"
             try:
                 line = input(f"\n{badge} > ").strip()
             except (EOFError, KeyboardInterrupt):

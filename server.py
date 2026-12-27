@@ -14,17 +14,20 @@ from __future__ import annotations
 import atexit
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,16 +37,18 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from simple_robust_tools import ACCESS_MODES, PermissionQueue, command_env, redact_secrets  # noqa: E402
 from wrapper import AgentSession  # noqa: E402
 
-HOST = os.getenv("MINIK_HOST", "0.0.0.0")
 PORT = int(os.getenv("MINIK_PORT", "8080"))
-SESSIONS_ROOT = (_HERE / "SESSIONS").resolve()
-USERS_ROOT = (SESSIONS_ROOT / "users").resolve()
-USERS_DB = (SESSIONS_ROOT / "users.json").resolve()
-SECRET_FILE = (SESSIONS_ROOT / ".auth_secret").resolve()
-RUNS_ROOT = (_HERE / "AGENT_RUNS").resolve()
+SESSIONS_ROOT = _HERE / "SESSIONS"
+USERS_ROOT = SESSIONS_ROOT / "users"
+USERS_DB = SESSIONS_ROOT / "users.json"
+SECRET_FILE = SESSIONS_ROOT / ".auth_secret"
+RUNS_ROOT = _HERE / "AGENT_RUNS"
 for _d in (SESSIONS_ROOT, USERS_ROOT, RUNS_ROOT):
+    if _d.resolve() != _d:
+        raise ValueError("Server storage directories must not be symlinks.")
     _d.mkdir(parents=True, exist_ok=True)
 
 _SID_RE = re.compile(r"^chat_[0-9a-f]{8}$")
@@ -51,10 +56,84 @@ _USER_RE = re.compile(r"^[a-zA-Z0-9_-]{2,32}$")
 _AUTH_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _SESSIONS: dict[str, AgentSession] = {}
-_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_WORKERS: dict[str, threading.Thread] = {}
+_STOPPING: set[str] = set()
+
+
+class PolicyError(ValueError):
+    """The web server cannot authorize this operation."""
+
+
+@dataclass(frozen=True)
+class WebPolicy:
+    host: str
+    projects: tuple[Path, ...]
+
+    @classmethod
+    def from_env(cls) -> WebPolicy:
+        host = os.getenv("MINIK_HOST", "127.0.0.1").strip()
+        if host == "localhost":
+            host = "127.0.0.1"
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError as exc:
+            raise PolicyError("MINIK_HOST must be localhost or an IPv4 address.") from exc
+        if not address.is_loopback and os.getenv("MINIK_ALLOW_LAN") != "1":
+            raise PolicyError("Non-loopback binding requires MINIK_ALLOW_LAN=1.")
+        projects = []
+        for value in os.getenv("MINIK_ALLOWED_WORKSPACE_ROOTS", "").split(os.pathsep):
+            if not value.strip():
+                continue
+            project = Path(value.strip()).expanduser()
+            if not project.is_absolute() or not project.is_dir():
+                raise PolicyError("Approved projects must be existing absolute directories.")
+            project = project.resolve(strict=True)
+            if project == project.parent or project == Path.home().resolve():
+                raise PolicyError("Choose a project folder instead of the filesystem root or home directory.")
+            if any(project.is_relative_to(root) or root.is_relative_to(project) for root in (SESSIONS_ROOT, RUNS_ROOT)):
+                raise PolicyError("Project folders must exclude server storage and automatic workspaces.")
+            if project not in projects:
+                projects.append(project)
+        return cls(str(address), tuple(projects))
+
+    def can_register(self, client: str, users: dict[str, Any]) -> bool:
+        return not users and ipaddress.ip_address(client).is_loopback
+
+    def workspace(self, username: str, sid: str, value: str = "", *, create: bool = False) -> Path:
+        """Only the session's own run directory or an explicitly approved project is usable."""
+        if not _USER_RE.fullmatch(username) or not _SID_RE.fullmatch(sid):
+            raise PolicyError("Invalid workspace owner or session.")
+        if not isinstance(value, str):
+            raise PolicyError("Invalid workspace.")
+        fresh = RUNS_ROOT / username / sid
+        try:
+            requested = Path(value).expanduser() if value else fresh
+            if not requested.is_absolute():
+                raise PolicyError("Select an approved project or a fresh workspace.")
+            path = requested.resolve()
+            if not value or requested == fresh:
+                if path != fresh or (create and value):
+                    raise PolicyError("Invalid automatic workspace.")
+                if create:
+                    path.mkdir(parents=True, exist_ok=False)
+            elif path not in self.projects or requested != path:
+                raise PolicyError("Workspace is outside the approved projects.")
+            if not path.is_dir() or path.resolve(strict=True) != path:
+                raise PolicyError("Workspace is unavailable or has changed.")
+            return path
+        except PolicyError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise PolicyError("Workspace is unavailable.") from exc
+
+
+POLICY = WebPolicy.from_env()
+HOST = POLICY.host
 
 
 def _get_auth_secret() -> bytes:
+    if SECRET_FILE.is_symlink():
+        raise PolicyError("Invalid authentication secret path.")
     if SECRET_FILE.exists():
         return SECRET_FILE.read_bytes().strip()
     sec = secrets.token_hex(32).encode("ascii")
@@ -72,17 +151,28 @@ def _hash_pw(password: str, salt_hex: str) -> str:
 
 
 def _load_users() -> dict[str, dict[str, str]]:
+    if USERS_DB.is_symlink():
+        raise PolicyError("Invalid account database.")
     if not USERS_DB.exists():
         return {}
     try:
-        return json.loads(USERS_DB.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        db = json.loads(USERS_DB.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PolicyError("Account database unavailable.") from exc
+    if not isinstance(db, dict):
+        raise PolicyError("Invalid account database.")
+    return db
 
 
 def _save_users(db: dict[str, dict[str, str]]) -> None:
-    USERS_DB.write_text(json.dumps(db, indent=2), encoding="utf-8")
-    os.chmod(USERS_DB, 0o600)
+    temp = USERS_DB.with_name(f".users-{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as out:
+            os.chmod(temp, 0o600)
+            json.dump(db, out, indent=2)
+        os.replace(temp, USERS_DB)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _sign_token(username: str) -> str:
@@ -97,7 +187,7 @@ def _verify_token(token: str) -> str | None:
     if len(parts) != 3:
         return None
     user, exp_s, sig = parts
-    if not _USER_RE.match(user):
+    if not _USER_RE.fullmatch(user):
         return None
     try:
         if int(exp_s) < int(time.time()):
@@ -109,8 +199,9 @@ def _verify_token(token: str) -> str | None:
 
 
 def _user_dir(username: str) -> Path:
-    d = (USERS_ROOT / username).resolve()
-    assert USERS_ROOT in d.parents
+    d = USERS_ROOT / username
+    if not _USER_RE.fullmatch(username) or (d / "chats").resolve() != d / "chats":
+        raise PolicyError("Invalid user directory.")
     (d / "chats").mkdir(parents=True, exist_ok=True)
     return d
 
@@ -120,15 +211,38 @@ def _user_memory_path(username: str) -> Path:
 
 
 def _valid_user_sid(username: str, sid: str) -> Path | None:
-    if not _SID_RE.match(sid or ""):
+    if not _SID_RE.fullmatch(sid or ""):
         return None
     chats_dir = _user_dir(username) / "chats"
-    p = (chats_dir / sid).resolve()
-    return p if chats_dir in p.parents else None
+    p = chats_dir / sid
+    return p if p.resolve() == p else None
 
 
 def _cache_key(username: str, sid: str) -> str:
     return f"{username}:{sid}"
+
+
+def _session_state(username: str, sid: str, sdir: Path) -> tuple[dict[str, Any], Path]:
+    """Validate persisted state before opening a workspace, including cached sessions."""
+    state_file = sdir / "session_state.json"
+    try:
+        if state_file.is_symlink():
+            raise PolicyError("Invalid session state.")
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PolicyError("Session state unavailable.") from exc
+    if not isinstance(state, dict) or state.get("id", sid) != sid:
+        raise PolicyError("Invalid session state.")
+    workspace = POLICY.workspace(username, sid, state.get("workspace_dir", ""))
+    return state, workspace
+
+
+def _open_session(username: str, sid: str, ws: Path, **options) -> AgentSession:
+    return AgentSession(
+        workspace_dir=ws, session_dir=_user_dir(username) / "chats" / sid, session_id=sid,
+        user_id=username, memory_file=_user_memory_path(username), permissions=PermissionQueue(),
+        **options,
+    )
 
 
 def _get_session(username: str, sid: str) -> AgentSession | None:
@@ -137,59 +251,42 @@ def _get_session(username: str, sid: str) -> AgentSession | None:
         return None
     ck = _cache_key(username, sid)
     with _CACHE_LOCK:
+        if ck in _STOPPING or not sdir.exists():
+            return None
+        _, ws = _session_state(username, sid, sdir)
         if ck in _SESSIONS:
-            return _SESSIONS[ck]
-        sp = sdir / "session_state.json"
-        st = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
-        ws = Path(st.get("workspace_dir") or (RUNS_ROOT / username / sid)).resolve()
-        os.environ["INTERACTIVE_TTY"] = "0"
-        sess = AgentSession(
-            workspace_dir=ws,
-            session_dir=sdir,
-            session_id=sid,
-            execution_mode=st.get("execution_mode", "docker"),
-            agent_mode=st.get("agent_mode", "edit"),
-            permission_policy=st.get("permission_policy", "auto"),
-            title=st.get("title", "New Chat"),
-            user_id=username,
-            memory_file=_user_memory_path(username),
-            context_limit_tokens=int(st.get("context_limit_tokens") or 25_000),
-            max_steps=int(st.get("max_steps") or 25),
-        )
+            sess = _SESSIONS[ck]
+            if sess.workspace_dir != ws:
+                raise PolicyError("Session workspace has changed.")
+            return sess
+        sess = _open_session(username, sid, ws)
         _SESSIONS[ck] = sess
-        _SESSION_LOCKS.setdefault(ck, threading.Lock())
         return sess
 
 
 def _create_session(username: str, payload: dict[str, Any]) -> dict[str, Any]:
     sid = f"chat_{uuid.uuid4().hex[:8]}"
     sdir = _user_dir(username) / "chats" / sid
-    raw_ws = str(payload.get("workspace") or "").strip()
-    ws = Path(raw_ws).expanduser().resolve() if raw_ws else (RUNS_ROOT / username / sid).resolve()
-    ws.mkdir(parents=True, exist_ok=True)
-    exec_mode = str(payload.get("execution_mode") or "docker").lower()
-    agent_mode = str(payload.get("agent_mode") or "edit").lower()
-    perm = str(payload.get("permission_policy") or "auto").lower()
-    ctx_lim = max(2000, min(250_000, int(payload.get("context_limit_tokens") or 25_000)))
-    m_steps = max(3, min(200, int(payload.get("max_steps") or 25)))
-    os.environ["INTERACTIVE_TTY"] = "0"
-    sess = AgentSession(
-        workspace_dir=ws,
-        session_dir=sdir,
-        session_id=sid,
-        execution_mode=exec_mode if exec_mode in ("docker", "folder") else "docker",
-        agent_mode=agent_mode if agent_mode in ("edit", "plan") else "edit",
-        permission_policy=perm if perm in ("auto", "ask", "strict") else "auto",
-        title=str(payload.get("title") or "New Chat")[:48],
-        user_id=username,
-        memory_file=_user_memory_path(username),
-        context_limit_tokens=ctx_lim,
-        max_steps=m_steps,
+    ws = POLICY.workspace(username, sid, payload.get("workspace", ""), create=True)
+    scope = payload.get("access_scope", "workspace")
+    if scope not in ACCESS_MODES:
+        raise PolicyError("Invalid access scope.")
+    try:
+        ctx_lim = max(2000, min(250_000, int(payload.get("context_limit_tokens") or 25_000)))
+        m_steps = max(3, min(200, int(payload.get("max_steps") or 25)))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise PolicyError("Invalid context or step limit.") from exc
+    sess = _open_session(
+        username, sid, ws,
+        execution_mode=str(payload.get("execution_mode") or "docker").lower(),
+        agent_mode=str(payload.get("agent_mode") or "edit").lower(),
+        permission_policy=str(payload.get("permission_policy") or "auto").lower(),
+        access_scope=scope, title=str(payload.get("title") or "New Chat")[:48],
+        context_limit_tokens=ctx_lim, max_steps=m_steps,
     )
     ck = _cache_key(username, sid)
     with _CACHE_LOCK:
         _SESSIONS[ck] = sess
-        _SESSION_LOCKS[ck] = threading.Lock()
     return json.loads((sdir / "session_state.json").read_text(encoding="utf-8"))
 
 
@@ -197,49 +294,145 @@ def _list_sessions(username: str) -> list[dict[str, Any]]:
     chats_dir = _user_dir(username) / "chats"
     items: list[dict[str, Any]] = []
     for d in chats_dir.iterdir():
-        if not d.is_dir() or not _SID_RE.match(d.name):
+        if d.is_symlink() or not d.is_dir() or not _SID_RE.fullmatch(d.name):
             continue
         sp = d / "session_state.json"
         if sp.exists():
             try:
-                st = json.loads(sp.read_text(encoding="utf-8"))
+                st, _ = _session_state(username, d.name, d)
                 ck = _cache_key(username, d.name)
                 with _CACHE_LOCK:
                     live = _SESSIONS.get(ck)
                 if st.get("status") == "running" and (live is None or live.status != "running"):
                     st["status"] = "idle"
                 items.append(st)
-            except Exception:
-                pass
+            except PolicyError:
+                items.append({"id": d.name, "title": "Unavailable workspace", "status": "unavailable"})
     items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
     return items
 
 
-def _read_events(sdir: Path, limit: int = 300) -> list[dict[str, Any]]:
-    ep = sdir / "events.jsonl"
-    if not ep.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for ln in ep.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+def _read_events(sdir: Path, limit: int = 300) -> tuple[list[dict[str, Any]], int]:
+    """Return recent complete events and the absolute cursor for the live stream."""
+    from collections import deque
+
+    recent = deque(maxlen=limit)
+    count = 0
+    try:
+        with (sdir / "events.jsonl").open("rb") as log:
+            for line in log:
+                if not line.endswith(b"\n"):
+                    break
+                recent.append(line)
+                count += 1
+    except FileNotFoundError:
+        pass
+    events = []
+    for line in recent:
         try:
-            out.append(json.loads(ln))
-        except Exception:
-            pass
-    return out
+            events.append(json.loads(line))
+        except ValueError:
+            continue
+    return events, count
+
+
+def _event_offset(value: str) -> int:
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 0
 
 
 def _git_diff_safe(ws: Path) -> str:
     try:
-        r = subprocess.run(["git", "diff"], cwd=str(ws), text=True, capture_output=True, timeout=5)
-        return (r.stdout.strip()[:12000] or "(no unstaged git diff)") if r.returncode == 0 else "(not a git repo)"
+        git_dir = ws / ".git"
+        if git_dir.is_symlink():
+            return "(outside workspace)"
+        if not git_dir.is_dir():
+            return "(not a standalone git repo)"
+        r = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff", "--no-ext-diff", "--no-textconv"], cwd=str(ws),
+            text=True, capture_output=True, timeout=5, env=command_env(),
+        )
+        return (redact_secrets(r.stdout)[0].strip()[:12000] or "(no unstaged git diff)") if r.returncode == 0 else "(not a git repo)"
     except Exception:
         return "(git unavailable)"
 
 
+def _queue_turn(key: str, sess: AgentSession, text: str) -> dict[str, bool] | None:
+    def worker() -> None:
+        current = text
+        try:
+            while current:
+                sess._send(current)
+                with _CACHE_LOCK:
+                    leftover = []
+                    while not sess._inbox.empty():
+                        leftover.append(sess._inbox.get_nowait())
+                    if not leftover or sess._stop_event.is_set():
+                        _WORKERS.pop(key, None)
+                        return
+                    current = "\n\n".join(leftover)
+        finally:
+            with _CACHE_LOCK:
+                if _WORKERS.get(key) is threading.current_thread():
+                    _WORKERS.pop(key)
+
+    with _CACHE_LOCK:
+        if key in _STOPPING or _SESSIONS.get(key) is not sess:
+            return None
+        if key in _WORKERS:
+            if text.split(maxsplit=1)[0].lower() in ("/access", "/permissions", "/docker", "/folder"):
+                return {"ok": False, "busy": True}
+            sess.enqueue_user_message(text)
+            return {"ok": True, "injected": True}
+        sess._stop_event.clear()
+        thread = threading.Thread(target=worker, daemon=True)
+        _WORKERS[key] = thread
+        try:
+            thread.start()
+        except Exception:
+            _WORKERS.pop(key)
+            raise
+        return {"ok": True, "queued": True}
+
+
+def _stop_session(key: str, *, delete: Path | None = None) -> bool | None:
+    """Block new work until the running turn has finished saving its state."""
+    with _CACHE_LOCK:
+        if key in _STOPPING:
+            return None
+        _STOPPING.add(key)
+        worker = _WORKERS.get(key)
+        sess = _SESSIONS.get(key)
+    try:
+        if sess:
+            sess.request_stop()
+        if worker:
+            worker.join()
+        if sess:
+            sess.close()
+            if sess.runtime.container_name:
+                raise OSError("Docker cleanup incomplete. Retry after the daemon is available.")
+        if delete is not None:
+            if delete.exists():
+                shutil.rmtree(delete)
+            with _CACHE_LOCK:
+                _SESSIONS.pop(key, None)
+        return worker is not None
+    finally:
+        with _CACHE_LOCK:
+            _STOPPING.discard(key)
+
+
 def _cleanup_all() -> None:
     with _CACHE_LOCK:
-        for s in list(_SESSIONS.values()):
-            s.close()
+        keys = list(_SESSIONS)
+    for key in keys:
+        try:
+            _stop_session(key)
+        except OSError as exc:
+            print(exc, file=sys.stderr)
 
 
 atexit.register(_cleanup_all)
@@ -355,13 +548,13 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
 <div class="auth-overlay show" id="authOverlay">
   <div class="auth-card">
     <h2>Minik-Ajan v3</h2>
-    <div style="font-size:12px;color:var(--mut)">Sign in or create a local profile for isolated chats & persistent memory.</div>
+    <div id="authHint" style="font-size:12px;color:var(--mut)">Sign in to your local profile.</div>
     <input id="authUser" placeholder="Username (2-32 chars: letters, numbers, _ -)" autocomplete="username">
     <input id="authPass" type="password" placeholder="Password (min 4 chars)" autocomplete="current-password">
     <div id="authErr" style="color:#ef4444;font-size:12px;min-height:16px"></div>
     <div style="display:flex;gap:8px">
       <button class="btn primary" id="btnLogin" style="flex:1">Sign In</button>
-      <button class="btn" id="btnRegister" style="flex:1">Register</button>
+      <button class="btn" id="btnRegister" style="flex:1" hidden>Register</button>
     </div>
   </div>
 </div>
@@ -401,6 +594,13 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
           <option value="ask">Ask (prompt shell/sudo)</option>
           <option value="strict">Strict (prompt every edit+cmd)</option>
         </select>
+        <span class="set-label">Filesystem access</span>
+        <select id="accessSel">
+          <option value="workspace">Workspace only</option>
+          <option value="ask">Ask for outside paths</option>
+          <option value="host">Full host access (Folder commands)</option>
+        </select>
+        <div id="accessNote"></div>
       </div>
       <div>
         <span class="set-label">Auto-Compact Context Limit (tokens)</span>
@@ -434,8 +634,9 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
         </select>
       </div>
       <div>
-        <span class="set-label">New Chat Workspace (optional)</span>
-        <input id="wsInput" placeholder="/path/to/repo">
+        <label class="set-label" for="wsInput">New Chat Workspace</label>
+        <select id="wsInput"><option value="">Fresh workspace</option></select>
+        <div id="workspaceError" role="alert"></div>
       </div>
       <div class="set-row">
         <button class="btn" id="btnMetaCogToggle">Meta-Cog: ON</button>
@@ -470,7 +671,7 @@ aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px sol
   <div class="working-bar" id="workBar"><span class="dot"></span><span id="workText" style="flex:1">Minik-Ajan is working...</span><button class="btn danger" id="btnStopBar" style="padding:3px 10px;font-size:11.5px">Stop</button></div>
   <div class="perm-bar" id="permBar">
     <strong style="color:var(--warn)">Permission needed:</strong>
-    <span id="permDetails" style="flex:1;font-family:monospace;font-size:12px"></span>
+    <span id="permDetails" style="flex:1;font-family:monospace;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto"></span>
     <input id="sudoPw" type="password" placeholder="sudo password" style="display:none;padding:4px 8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--tx)">
     <button class="btn primary" id="btnAllow">Approve</button>
     <button class="btn" id="btnDeny">Deny</button>
@@ -517,10 +718,18 @@ async function api(url, opts) {
   return r;
 }
 
-function showAuth() {
+async function showAuth() {
   if (es) { es.close(); es = null; }
   currentUser = null; activeId = null;
+  updatePerm(null);
   $('authOverlay').classList.add('show');
+  $('btnRegister').hidden = true;
+  $('authHint').textContent = 'Sign in to your local profile.';
+  const response = await fetch('/api/auth/status');
+  if (response.ok && (await response.json()).registration_open) {
+    $('btnRegister').hidden = false;
+    $('authHint').textContent = 'Register the first local owner.';
+  }
 }
 
 async function doAuth(mode) {
@@ -533,12 +742,15 @@ async function doAuth(mode) {
   if (!r.ok) { $('authErr').textContent = d.error || 'Auth failed'; return; }
   $('authPass').value = '';
   $('authOverlay').classList.remove('show');
-  await bootUser(d.username);
+  await bootUser(d);
 }
 
-async function bootUser(uname) {
-  currentUser = uname;
-  $('userBadge').textContent = '@' + uname;
+async function bootUser(profile) {
+  currentUser = profile.username;
+  $('userBadge').textContent = '@' + currentUser;
+  const selector = $('wsInput');
+  selector.replaceChildren(new Option('Fresh workspace', ''));
+  for (const project of profile.projects) selector.add(new Option(project, project));
   await loadMemory();
   await refreshList();
 }
@@ -625,7 +837,7 @@ function renderEvent(ev, record = true) {
 
 function renderSlashBar(skills) {
   const bar = $('slashBar'); bar.replaceChildren();
-  const cmds = ['/stop', '/meta-cog ', '/fact-check ', '/urgency ', '/budget ', '/swarm-research ', '/turn-control ', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/teamwork ', '/limit '];
+  const cmds = ['/stop', '/meta-cog ', '/fact-check ', '/urgency ', '/budget ', '/swarm-research ', '/turn-control ', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/access ', '/teamwork ', '/limit '];
   (skills || []).filter(s => s !== 'fact-check' && s !== 'swarm-research').forEach(s => cmds.push('/' + s));
   cmds.forEach(c => {
     const b = mk('button', 'chip', c.trim());
@@ -636,6 +848,14 @@ function renderSlashBar(skills) {
     bar.append(b);
   });
 }
+
+const switches = [
+  ['btnVerifyToggle', 'double_check', 'Verify', 'verify'],
+  ['btnMetaCogToggle', 'meta_cog_enabled', 'Meta-Cog', 'meta-cog'],
+  ['btnFactCheckToggle', 'fact_check_enabled', 'Fact-Check', 'fact-check'],
+  ['btnUrgencyToggle', 'urgency_enabled', 'Urgency', 'urgency'],
+  ['btnTurnCtrlToggle', 'turn_control_enabled', 'Turn-Ctrl', 'turn-control']
+];
 
 function renderState(st) {
   currentState = st;
@@ -653,20 +873,18 @@ function renderState(st) {
   $('btnAgentEdit').classList.toggle('active-pill', st.agent_mode === 'edit');
   $('btnAgentPlan').classList.toggle('active-pill', st.agent_mode === 'plan');
   $('permSel').value = st.permission_policy || 'auto';
+  $('accessSel').value = st.access_scope || 'workspace';
+  $('accessNote').textContent = st.execution_mode === 'docker' ? 'Commands stay in Docker.' :
+    st.access_scope === 'host' ? 'Commands can access all files available to your account.' : 'Commands stay in the workspace.';
   if (document.activeElement !== $('ctxLimitInput')) $('ctxLimitInput').value = lim;
   if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps || 25;
   if (document.activeElement !== $('budgetInput')) $('budgetInput').value = st.budget_enabled === false ? 'off' : (st.budget_override_s || 'auto');
   if (st.swarm_mode) $('swarmSel').value = st.swarm_mode;
-  const dc = st.double_check !== false;
-  $('btnVerifyToggle').textContent = dc ? 'Verify: ON' : 'Verify: OFF'; $('btnVerifyToggle').classList.toggle('active-pill', dc);
-  const mc = st.meta_cog_enabled !== false;
-  $('btnMetaCogToggle').textContent = mc ? 'Meta-Cog: ON' : 'Meta-Cog: OFF'; $('btnMetaCogToggle').classList.toggle('active-pill', mc);
-  const fc = st.fact_check_enabled !== false;
-  $('btnFactCheckToggle').textContent = fc ? 'Fact-Check: ON' : 'Fact-Check: OFF'; $('btnFactCheckToggle').classList.toggle('active-pill', fc);
-  const ur = st.urgency_enabled !== false;
-  $('btnUrgencyToggle').textContent = ur ? 'Urgency: ON' : 'Urgency: OFF'; $('btnUrgencyToggle').classList.toggle('active-pill', ur);
-  const tc = st.turn_control_enabled !== false;
-  $('btnTurnCtrlToggle').textContent = tc ? 'Turn-Ctrl: ON' : 'Turn-Ctrl: OFF'; $('btnTurnCtrlToggle').classList.toggle('active-pill', tc);
+  for (const [id, key, label] of switches) {
+    const enabled = st[key] !== false;
+    $(id).textContent = label + (enabled ? ': ON' : ': OFF');
+    $(id).classList.toggle('active-pill', enabled);
+  }
   const dl = $('btnDlPayload'); dl.style.display = st.has_payload ? 'block' : 'none'; dl.href = `/api/sessions/${st.id}/payload`;
   $('ctxFill').style.width = pct + '%';
   $('ctxInfo').textContent = `${est.toLocaleString()} / ${lim.toLocaleString()} tok (${pct}% before auto-compact)`;
@@ -702,58 +920,73 @@ async function refreshList() {
     title.append(document.createTextNode(st.title || st.id));
     const del = mk('button', 'del-btn', '×');
     del.title = 'Delete chat';
-    del.onclick = async e => { e.stopPropagation(); await api(`/api/sessions/${st.id}`, {method:'DELETE'}); if (activeId === st.id) { activeId = null; $('feed').replaceChildren(); } await refreshList(); };
+    del.onclick = async e => { e.stopPropagation(); await api(`/api/sessions/${st.id}`, {method:'DELETE'}); if (activeId === st.id) { es?.close(); activeId = null; updatePerm(null); $('feed').replaceChildren(); } await refreshList(); };
     row.append(title, del);
     const pills = mk('div', 'pills');
     pills.append(mk('span', `pill ${st.execution_mode === 'docker' ? 'docker' : ''}`, st.execution_mode));
     pills.append(mk('span', `pill ${st.agent_mode === 'plan' ? 'plan' : ''}`, st.agent_mode));
     pills.append(mk('span', '', `$${(st.usage_totals?.estimated_cost_usd || 0).toFixed(4)}`));
     item.append(row, pills);
-    item.onclick = () => selectChat(st.id);
+    if (st.status === 'unavailable') {
+      item.title = 'Approve this project on the server to reopen it.';
+    } else {
+      item.onclick = () => selectChat(st.id);
+    }
     box.append(item);
   });
-  if (!activeId && list.length) selectChat(list[0].id);
+  const first = list.find(st => st.status !== 'unavailable');
+  if (!activeId && first) selectChat(first.id);
 }
 
 async function selectChat(id) {
   activeId = id;
+  updatePerm(null);
   if (es) { es.close(); es = null; }
   const res = await api(`/api/sessions/${id}`);
   if (!res.ok) return;
   const data = await res.json();
+  if (activeId !== id || es) return;
   renderState(data.state);
   $('gitDiff').textContent = data.git_diff || '(none)';
   curTurnTools = null;
   feedEvents = [];
   $('feed').replaceChildren();
-  (data.events || []).forEach(e => renderEvent(e, true));
+  data.events.forEach(e => renderEvent(e));
   updatePerm(data.pending_permission);
-  es = new EventSource(`/api/sessions/${id}/stream?offset=${(data.events || []).length}`);
+  es = new EventSource(`/api/sessions/${id}/stream?offset=${data.total_events}`);
   es.onmessage = e => {
-    try { renderEvent(JSON.parse(e.data)); } catch {}
-    syncMeta();
+    if (activeId === id) renderEvent(JSON.parse(e.data));
   };
   await refreshList();
 }
 
+let pendingId = null;
+let metaInFlight = false;
 async function syncMeta() {
-  if (!activeId || !currentUser) return;
-  const r = await api(`/api/sessions/${activeId}?meta_only=1`);
-  if (!r.ok) return;
-  const d = await r.json();
-  renderState(d.state);
-  $('gitDiff').textContent = d.git_diff || '(none)';
-  updatePerm(d.pending_permission);
+  if (!activeId || !currentUser || metaInFlight) return;
+  const id = activeId;
+  metaInFlight = true;
+  try {
+    const diff = $('drawer').classList.contains('open') ? 1 : 0;
+    const r = await api(`/api/sessions/${id}?meta_only=1&diff=${diff}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    if (activeId !== id) return;
+    renderState(d.state);
+    if (d.git_diff !== undefined) $('gitDiff').textContent = d.git_diff;
+    updatePerm(d.pending_permission);
+  } finally {
+    metaInFlight = false;
+  }
 }
 
 function updatePerm(p) {
-  const bar = $('permBar');
+  if (pendingId !== p?.id) $('sudoPw').value = '';
+  pendingId = p?.id;
+  $('permBar').classList.toggle('show', Boolean(p));
   if (p) {
-    $('permDetails').textContent = `[${p.category}] ${p.details}`;
+    $('permDetails').textContent = `[${p.category}] ${p.detail}`;
     $('sudoPw').style.display = p.requires_sudo ? 'inline-block' : 'none';
-    bar.classList.add('show');
-  } else {
-    bar.classList.remove('show'); $('sudoPw').value = '';
   }
 }
 
@@ -779,9 +1012,10 @@ async function sendText(txt) {
     await stopRun();
     return;
   }
-  await api(`/api/sessions/${activeId}/send`, {
+  const response = await api(`/api/sessions/${activeId}/send`, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})
   });
+  if (response.status === 409) $('accessNote').textContent = 'Stop the active turn before changing permissions.';
   if (text.startsWith('/remember') || text.startsWith('/forget')) setTimeout(loadMemory, 500);
   setTimeout(syncMeta, 400);
 }
@@ -793,12 +1027,14 @@ async function createChat() {
       workspace: $('wsInput').value,
       execution_mode: currentState?.execution_mode || 'docker',
       permission_policy: $('permSel').value || 'auto',
+      access_scope: 'workspace',
       context_limit_tokens: Number($('ctxLimitInput').value) || 25000,
       max_steps: Number($('maxStepsInput').value) || 25
     })
   });
   const st = await r.json();
-  await selectChat(st.id);
+  $('workspaceError').textContent = r.ok ? '' : st.error;
+  if (r.ok) await selectChat(st.id);
 }
 
 $('btnLogin').onclick = () => doAuth('login');
@@ -812,42 +1048,44 @@ $('btnStopBar').onclick = stopRun;
 function autoGrowPrompt() { const el = $('prompt'); el.style.height = 'auto'; el.style.height = Math.min(Math.max(el.scrollHeight, 54), 280) + 'px'; }
 $('prompt').addEventListener('input', autoGrowPrompt);
 $('prompt').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendText(); } });
-$('btnModeDocker').onclick = () => activeId ? sendText('/docker') : null;
-$('btnModeFolder').onclick = () => activeId ? sendText('/folder') : null;
-$('btnAgentEdit').onclick = () => activeId ? sendText('/edit') : null;
-$('btnAgentPlan').onclick = () => activeId ? sendText('/plan') : null;
-$('permSel').onchange = () => activeId && sendText('/permissions ' + $('permSel').value);
+for (const [id, command] of Object.entries({
+  btnModeDocker: '/docker', btnModeFolder: '/folder', btnAgentEdit: '/edit',
+  btnAgentPlan: '/plan', btnPackNow: '/pack', btnCompactNow: '/compact'
+})) $(id).onclick = () => activeId && sendText(command);
+for (const [id, command] of Object.entries({
+  accessSel: '/access', permSel: '/permissions', swarmSel: '/swarm-research'
+})) $(id).onchange = () => activeId && sendText(command + ' ' + $(id).value);
+for (const [id, key, label, command] of switches) {
+  $(id).onclick = () => currentState && sendText('/' + command + (currentState[key] === false ? ' on' : ' off'));
+}
 $('btnSetLimit').onclick = () => activeId && sendText('/limit ' + $('ctxLimitInput').value);
 $('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInput').value);
-$('btnVerifyToggle').onclick = () => currentState && sendText(currentState.double_check === false ? '/verify on' : '/verify off');
 $('btnFullOutToggle').onclick = () => { showFullOutput = !showFullOutput; localStorage.setItem('minik_full_output', showFullOutput ? '1' : '0'); syncFullOutBtn(); rerenderFeed(); };
 syncFullOutBtn();
-$('btnMetaCogToggle').onclick = () => currentState && sendText(currentState.meta_cog_enabled === false ? '/meta-cog on' : '/meta-cog off');
-$('btnFactCheckToggle').onclick = () => currentState && sendText(currentState.fact_check_enabled === false ? '/fact-check on' : '/fact-check off');
-$('btnUrgencyToggle').onclick = () => currentState && sendText(currentState.urgency_enabled === false ? '/urgency on' : '/urgency off');
-$('btnTurnCtrlToggle').onclick = () => currentState && sendText(currentState.turn_control_enabled === false ? '/turn-control on' : '/turn-control off');
-$('swarmSel').onchange = () => activeId && sendText('/swarm-research ' + $('swarmSel').value);
 $('btnSetBudget').onclick = () => activeId && sendText('/budget ' + ($('budgetInput').value.trim() || 'auto'));
-$('btnPackNow').onclick = () => activeId && sendText('/pack');
-$('btnCompactNow').onclick = () => activeId && sendText('/compact');
 $('btnToggleDrawer').onclick = () => { $('drawer').classList.toggle('open'); syncMeta(); loadMemory(); };
 $('btnSaveMem').onclick = async () => {
   await api('/api/memory', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({memory:$('memBox').value})});
   $('btnSaveMem').textContent = 'Saved!'; setTimeout(() => $('btnSaveMem').textContent = 'Save', 1200);
 };
-$('btnAllow').onclick = async () => {
-  await api(`/api/sessions/${activeId}/permission`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({allow:true, sudo_password:$('sudoPw').value})});
-  updatePerm(null);
-};
-$('btnDeny').onclick = async () => {
-  await api(`/api/sessions/${activeId}/permission`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({allow:false})});
-  updatePerm(null);
-};
+async function answerPermission(allow) {
+  if (!pendingId) return;
+  const id = pendingId;
+  const body = {id, allow, sudo_password: allow ? $('sudoPw').value : ''};
+  $('sudoPw').value = '';
+  await api(`/api/sessions/${activeId}/permission`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  });
+  if (pendingId === id) updatePerm(null);
+  await syncMeta();
+}
+$('btnAllow').onclick = () => answerPermission(true);
+$('btnDeny').onclick = () => answerPermission(false);
 
 setInterval(() => { if (activeId && currentUser) syncMeta(); }, 2500);
 (async () => {
   const r = await fetch('/api/me');
-  if (r.ok) { const d = await r.json(); $('authOverlay').classList.remove('show'); await bootUser(d.username); }
+  if (r.ok) { const d = await r.json(); $('authOverlay').classList.remove('show'); await bootUser(d); }
   else showAuth();
 })();
 </script>
@@ -860,6 +1098,12 @@ class MinikHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _send_json(self, obj: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -871,11 +1115,12 @@ class MinikHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_json(self) -> dict[str, Any]:
-        n = int(self.headers.get("Content-Length", "0"))
-        if n <= 0 or n > 1_000_000:
-            return {}
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
+            n = int(self.headers.get("Content-Length", "0"))
+            if n <= 0 or n > 1_000_000:
+                return {}
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            return body if isinstance(body, dict) else {}
         except Exception:
             return {}
 
@@ -891,6 +1136,9 @@ class MinikHandler(BaseHTTPRequestHandler):
         m = c.get("minik_auth")
         return _verify_token(m.value) if m else None
 
+    def _profile(self, user: str) -> dict[str, Any]:
+        return {"username": user, "projects": [str(path) for path in POLICY.projects]}
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -905,12 +1153,20 @@ class MinikHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
+        if path == "/api/auth/status":
+            try:
+                with _AUTH_LOCK:
+                    registration_open = POLICY.can_register(self.client_address[0], _load_users())
+            except PolicyError as exc:
+                return self._send_json({"error": str(exc)}, 503)
+            return self._send_json({"registration_open": registration_open})
+
         user = self._current_user()
         if not user:
             return self._send_json({"error": "authentication required"}, 401)
 
         if path == "/api/me":
-            return self._send_json({"username": user})
+            return self._send_json(self._profile(user))
 
         if path == "/api/memory":
             mp = _user_memory_path(user)
@@ -926,14 +1182,24 @@ class MinikHandler(BaseHTTPRequestHandler):
             if not sdir or not sdir.exists():
                 return self._send_json({"error": "session not found"}, 404)
 
+            try:
+                st, ws = _session_state(user, sid, sdir)
+            except PolicyError as exc:
+                return self._send_json({"error": str(exc)}, 403)
             if sub == "payload":
-                sp_f = sdir / "session_state.json"
-                st_p = json.loads(sp_f.read_text(encoding="utf-8")) if sp_f.exists() else {}
-                ws_p = Path(st_p.get("workspace_dir") or (RUNS_ROOT / user / sid)).resolve()
-                zp = ws_p / "PAYLOAD.zip"
-                if not zp.exists():
+                zp = ws / "PAYLOAD.zip"
+                if zp.is_symlink():
+                    return self._send_json({"error": "Invalid archive path."}, 403)
+                if not zp.is_file():
                     return self._send_json({"error": "PAYLOAD.zip not generated yet (click Pack ZIP or run /pack)"}, 404)
-                raw_z = zp.read_bytes()
+                try:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    with os.fdopen(os.open(zp, flags), "rb") as archive:
+                        if not stat.S_ISREG(os.fstat(archive.fileno()).st_mode):
+                            raise OSError("Invalid archive.")
+                        raw_z = archive.read()
+                except OSError:
+                    return self._send_json({"error": "Archive unavailable."}, 403)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Disposition", f'attachment; filename="{sid}_PAYLOAD.zip"')
@@ -943,38 +1209,55 @@ class MinikHandler(BaseHTTPRequestHandler):
                 return
 
             if sub == "stream":
-                offset = int((qs.get("offset") or ["0"])[0])
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                ep = sdir / "events.jsonl"
-                sent = offset
-                try:
-                    for _ in range(1200):
-                        if ep.exists():
-                            lines = ep.read_text(encoding="utf-8", errors="replace").splitlines()
-                            while sent < len(lines):
-                                self.wfile.write(f"data: {lines[sent]}\n\n".encode("utf-8"))
-                                self.wfile.flush()
-                                sent += 1
-                        time.sleep(0.5)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                return
+                offset = _event_offset(self.headers.get("Last-Event-ID") or (qs.get("offset") or ["0"])[0])
+                return self._stream_events(sdir / "events.jsonl", offset)
 
-            sp = sdir / "session_state.json"
-            st = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {"id": sid}
-            perm_f = sdir / "PERMISSION_REQUEST.json"
-            pending = json.loads(perm_f.read_text(encoding="utf-8")) if perm_f.exists() else None
-            ws = Path(st.get("workspace_dir") or (RUNS_ROOT / user / sid))
-            resp = {"state": st, "pending_permission": pending, "git_diff": _git_diff_safe(ws)}
+            with _CACHE_LOCK:
+                session = _SESSIONS.get(_cache_key(user, sid))
+                pending = session.runtime.control.permissions.pending() if session else None
+            resp = {"state": st, "pending_permission": pending}
             if qs.get("meta_only") != ["1"]:
-                resp["events"] = _read_events(sdir)
+                resp["events"], resp["total_events"] = _read_events(sdir)
+            if qs.get("diff") != ["0"]:
+                resp["git_diff"] = _git_diff_safe(ws)
             return self._send_json(resp)
 
         self._send_json({"error": "not found"}, 404)
+
+    def _stream_events(self, path: Path, offset: int) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        log = None
+        sent = 0
+        try:
+            for tick in range(1200):
+                if not path.parent.exists():
+                    break
+                if log is None and path.exists():
+                    log = path.open("rb")
+                if log is not None:
+                    while True:
+                        start = log.tell()
+                        line = log.readline()
+                        if not line.endswith(b"\n"):
+                            log.seek(start)
+                            break
+                        sent += 1
+                        if sent > offset:
+                            self.wfile.write(f"id: {sent}\ndata: ".encode() + line + b"\n")
+                    offset = min(offset, sent)
+                if tick % 30 == 0:
+                    self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+                time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError, FileNotFoundError):
+            pass
+        finally:
+            if log:
+                log.close()
 
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
@@ -983,15 +1266,18 @@ class MinikHandler(BaseHTTPRequestHandler):
         if path in ("/api/auth/register", "/api/auth/login"):
             uname = str(body.get("username") or "").strip()
             pw = str(body.get("password") or "")
-            if not _USER_RE.match(uname):
+            if not _USER_RE.fullmatch(uname):
                 return self._send_json({"error": "Username must be 2-32 chars (letters, digits, _ or -)."}, 400)
             if len(pw) < 4:
                 return self._send_json({"error": "Password must be at least 4 characters."}, 400)
             with _AUTH_LOCK:
-                db = _load_users()
+                try:
+                    db = _load_users()
+                except PolicyError as exc:
+                    return self._send_json({"error": str(exc)}, 503)
                 if path.endswith("/register"):
-                    if uname in db:
-                        return self._send_json({"error": "Username already exists."}, 409)
+                    if not POLICY.can_register(self.client_address[0], db):
+                        return self._send_json({"error": "Registration is only available to the first local owner."}, 403)
                     salt = secrets.token_hex(16)
                     db[uname] = {"salt": salt, "hash": _hash_pw(pw, salt), "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
                     _save_users(db)
@@ -1002,7 +1288,7 @@ class MinikHandler(BaseHTTPRequestHandler):
                         return self._send_json({"error": "Invalid username or password."}, 401)
             tok = _sign_token(uname)
             return self._send_json(
-                {"username": uname},
+                self._profile(uname),
                 200,
                 {"Set-Cookie": f"minik_auth={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"},
             )
@@ -1015,7 +1301,11 @@ class MinikHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "authentication required"}, 401)
 
         if path == "/api/sessions":
-            return self._send_json(_create_session(user, body), 201)
+            try:
+                session = _create_session(user, body)
+            except PolicyError as exc:
+                return self._send_json({"error": str(exc)}, 403)
+            return self._send_json(session, 201)
 
         m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})/(send|permission|stop)$", path)
         if m:
@@ -1025,60 +1315,39 @@ class MinikHandler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "session not found"}, 404)
 
             if action == "permission":
-                (sdir / "PERMISSION_RESPONSE.json").write_text(
-                    json.dumps({"allow": bool(body.get("allow")), "sudo_password": str(body.get("sudo_password") or "")}),
-                    encoding="utf-8",
-                )
+                try:
+                    _session_state(user, sid, sdir)
+                except PolicyError as exc:
+                    return self._send_json({"error": str(exc)}, 403)
+                with _CACHE_LOCK:
+                    session = _SESSIONS.get(_cache_key(user, sid))
+                    accepted = session and session.runtime.control.permissions.respond(
+                        body.get("id"), body.get("allow") is True, str(body.get("sudo_password") or ""),
+                    )
+                if not accepted:
+                    return self._send_json({"error": "Permission request expired or changed."}, 409)
                 return self._send_json({"ok": True})
 
-            if action == "stop":
-                sess = _get_session(user, sid)
-                if not sess:
-                    return self._send_json({"error": "session load failed"}, 500)
-                was_running = sess.request_stop()
-                if not was_running:
-                    sess.status = "idle"
-                    sess._save_state()
-                return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
-
+            key = _cache_key(user, sid)
             text = str(body.get("text") or "").strip()
+            if action == "stop" or text.lower() in ("/stop", "/cancel", "/abort"):
+                try:
+                    was_running = _stop_session(key)
+                except OSError as exc:
+                    return self._send_json({"error": str(exc)}, 500)
+                if was_running is None:
+                    return self._send_json({"error": "session is stopping"}, 409)
+                return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
             if not text:
                 return self._send_json({"error": "empty text"}, 400)
-            sess = _get_session(user, sid)
-            if not sess:
-                return self._send_json({"error": "session load failed"}, 500)
-
-            # Intercept /stop out-of-band so it never deadlocks behind _SESSION_LOCKS!
-            if text.lower() in ("/stop", "/cancel", "/abort"):
-                was_running = sess.request_stop()
-                if not was_running:
-                    sess.emit("slash", "No active run to stop.")
-                return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
-
-            lock = _SESSION_LOCKS.setdefault(_cache_key(user, sid), threading.Lock())
-            # If the agent (or a sub-agent) is actively running, slip the user's message straight into its live inbox!
-            if not lock.acquire(blocking=False):
-                sess.enqueue_user_message(text)
-                return self._send_json({"ok": True, "injected": True})
-
-            def _worker(initial_text: str) -> None:
-                try:
-                    cur = initial_text
-                    while cur:
-                        sess.send(cur)
-                        # Catch any message that slipped into _inbox during the final microsecond before unlock
-                        leftover: list[str] = []
-                        while True:
-                            try:
-                                leftover.append(sess._inbox.get_nowait())
-                            except Exception:
-                                break
-                        cur = "\n\n".join(leftover) if (leftover and not sess._stop_event.is_set()) else ""
-                finally:
-                    lock.release()
-
-            threading.Thread(target=_worker, args=(text,), daemon=True).start()
-            return self._send_json({"ok": True, "queued": True})
+            try:
+                sess = _get_session(user, sid)
+            except PolicyError as exc:
+                return self._send_json({"error": str(exc)}, 403)
+            result = _queue_turn(key, sess, text) if sess else None
+            if result is None:
+                return self._send_json({"error": "session unavailable"}, 409)
+            return self._send_json(result, 409 if result.get("busy") else 200)
 
         self._send_json({"error": "not found"}, 404)
 
@@ -1107,18 +1376,19 @@ class MinikHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "invalid session id"}, 400)
         sid = m.group(1)
         sdir = _valid_user_sid(user, sid)
-        ck = _cache_key(user, sid)
-        with _CACHE_LOCK:
-            sess = _SESSIONS.pop(ck, None)
-            _SESSION_LOCKS.pop(ck, None)
-        if sess:
-            sess.close()
-        if sdir and sdir.exists():
-            shutil.rmtree(sdir, ignore_errors=True)
+        if not sdir or not sdir.exists():
+            return self._send_json({"error": "session not found"}, 404)
+        try:
+            if _stop_session(_cache_key(user, sid), delete=sdir) is None:
+                return self._send_json({"error": "session is stopping"}, 409)
+        except OSError as exc:
+            return self._send_json({"error": str(exc)}, 500)
         return self._send_json({"deleted": sid})
 
 
 def main() -> None:
+    if not ipaddress.ip_address(HOST).is_loopback:
+        print("LAN access enabled. Anyone with an account can run commands on this host.", file=sys.stderr)
     srv = ThreadingHTTPServer((HOST, PORT), MinikHandler)
     print(f"🚀 Minik-Ajan v3 Web Control Center listening on http://{HOST}:{PORT}", flush=True)
     try:

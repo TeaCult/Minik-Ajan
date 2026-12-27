@@ -1,6 +1,3 @@
-# Minik-Ajan v3.0 Minimal Core Dependencies (Python 3.11–3.14 stdlib + 2 packages)
 requests>=2.31.0
 PyYAML>=6.0
-
-# Optional: enables web_search tool (falls back cleanly if omitted)
-# duckduckgo-search>=6.0.0
+beautifulsoup4>=4.12

@@ -16,4 +16,4 @@ Use this workflow whenever researching multi-domain or time-sensitive topics usi
    - **NEVER retry** a 404 URL or an identical empty search; broaden query terms once or move on.
 4. **Compact structured worker briefs:** Each worker returns at most 4 verified items using: `Headline | Outlet | Date | 1-sentence verified fact | URL`.
 5. **Adversarial cross-synthesis:** After workers return, run one `Cross_Thinker` sub-agent (or synthesize directly if time budget is tight) strictly over the returned briefs—do not restart broad web crawling—to connect second-order effects across domains, expose framing contradictions, and flag unverified claims.
-6. **Respect time & critic signals:** When a `[TIME BUDGET]` or `[META-CRITIC STEERING]` message arrives, stop spawning new workers immediately and deliver the clearest verified synthesis from evidence already gathered.
+6. **Respect time & critic signals:** When an URGENCY GATE 2 or [META-COG STEERING] message arrives, stop spawning new workers immediately and deliver the clearest verified synthesis from evidence already gathered.

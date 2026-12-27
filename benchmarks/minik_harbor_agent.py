@@ -236,7 +236,7 @@ class MinikAjanHarborAgent(BaseAgent):
             cmd = (
                 f"if [ ! -f {shlex.quote(path)} ]; then echo 'ERROR: File not found'; exit 1; fi; "
                 f"total=$(wc -l < {shlex.quote(path)}); "
-                f"echo \"FILE: {path} (lines {s}-{e} of $total)\"; "
+                f"printf 'FILE: %s (lines {s}-{e} of %s)\\n' {shlex.quote(path)} \"$total\"; "
                 f"nl -ba {shlex.quote(path)} | sed -n '{s},{e}p'"
             )
             res = await env.exec(command=cmd, timeout_sec=30)
@@ -273,7 +273,7 @@ class MinikAjanHarborAgent(BaseAgent):
             cmd = (
                 f"mkdir -p \"$(dirname {shlex.quote(path)})\" && "
                 f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(path)} && "
-                f"echo \"WROTE {path} ({len(content)} bytes)\""
+                f"printf 'WROTE %s ({len(content)} bytes)\\n' {shlex.quote(path)}"
             )
             res = await env.exec(command=cmd, timeout_sec=30)
             return (res.stdout or res.stderr or "ERROR: write failed").strip()

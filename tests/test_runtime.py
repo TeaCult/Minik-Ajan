@@ -1,0 +1,448 @@
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import server
+import simple_robust_tools as tools
+import wrapper
+
+
+CFG = {"provider": "test", "model": "mock", "url": "https://example.invalid/chat", "api_key": "test"}
+
+
+def reply(content="", *calls):
+    return {"choices": [{"message": {"content": content, "tool_calls": list(calls)}}]}, 1
+
+
+def tool(name, **arguments):
+    return {"id": name, "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.env = patch.dict(os.environ, {
+            "ALLOW_FOLDER_FALLBACK": "0", "INTERACTIVE_TTY": "0", "PERMISSION_MODE": "interactive",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        provider = patch("wrapper.resolve_llm_provider", return_value=CFG)
+        provider.start()
+        self.addCleanup(provider.stop)
+
+    def session(self, **kwargs):
+        session = wrapper.AgentSession(self.root / "workspace", session_dir=self.root / "chat", **kwargs)
+        self.addCleanup(session.close)
+        return session
+
+    def test_registry_matches_advertised_tools(self):
+        for schemas in (wrapper.BASE_TOOL_SCHEMAS, wrapper.ALL_TOOL_SCHEMAS):
+            names = [item["function"]["name"] for item in schemas]
+            self.assertEqual(len(names), len(set(names)))
+            self.assertEqual(names.count("finish"), 1)
+            self.assertNotIn("http", names)
+        self.assertEqual(set(names), set(tools.TOOL_REGISTRY))
+        self.assertNotIn("invoke_subagent", [item["function"]["name"] for item in wrapper.BASE_TOOL_SCHEMAS])
+        self.assertEqual(wrapper.FINISH_TOOL_SCHEMA["function"]["parameters"]["required"], ["status", "summary"])
+
+        runtime = self.session(execution_mode="folder", agent_mode="plan").runtime
+        for name in tools.MUTATING_TOOLS:
+            self.assertIn("BLOCKED (PLAN MODE)", runtime.dispatch(name, {})[0])
+        for name in ("http", "close", "set_execution_mode", "finish", "invoke_subagent"):
+            self.assertIn("Unknown tool", runtime.dispatch(name, {})[0])
+        self.assertIn("Unknown tool", runtime.dispatch("http", {"method": "POST", "url": "https://example.invalid"})[0])
+        runtime.agent_mode = "edit"
+        self.assertIn("Unknown tool", runtime.dispatch("http", {})[0])
+        (runtime.workspace_dir / "demo.sh").write_text("echo demo")
+        self.assertIn("STDOUT: demo", runtime.dispatch("run_shell_script", {"path": "demo.sh"})[0])
+
+    def test_finish_closes_batch_and_persists_summary(self):
+        session = self.session(execution_mode="folder", double_check=False)
+        calls = [
+            tool("list"), tool("finish", status="completed", summary="verified"),
+            tool("write", path="skipped", content="bad"), tool("invoke_subagent", task="skipped"),
+            tool("invoke_subagent", task="also skipped"),
+        ]
+        with patch("wrapper.call_llm", return_value=reply("", *calls)), patch.object(session, "spawn_subagent") as spawn:
+            result = session.send("test")
+        spawn.assert_not_called()
+        self.assertFalse((session.workspace_dir / "skipped").exists())
+        self.assertEqual(result["status"], "completed")
+        saved = json.loads((session.session_dir / "messages.json").read_text())
+        self.assertEqual([m["tool_call_id"] for m in saved[3:-1]], [call["id"] for call in calls])
+        self.assertEqual(len({call["id"] for call in calls}), len(calls))
+        self.assertTrue(all("Skipped" in m["content"] for m in saved[5:-1]))
+        self.assertEqual(saved[-1], {"role": "assistant", "content": result["summary"]})
+
+    def test_steering_follows_entire_batch(self):
+        session = self.session(execution_mode="folder", double_check=False)
+        calls = [tool("list"), tool("finish", summary="early"), tool("git_status")]
+        history = []
+
+        def provider(messages, *args, **kwargs):
+            history.append(list(messages))
+            if len(history) == 1:
+                session.enqueue_user_message("follow up")
+                return reply("", *calls)
+            return reply("final")
+
+        with patch("wrapper.call_llm", side_effect=provider):
+            result = session.send("test")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(history), 2)
+        self.assertEqual([m["role"] for m in history[1][-5:]], ["assistant", "tool", "tool", "tool", "user"])
+        self.assertIn("follow up", history[1][-1]["content"])
+        self.assertIn("Skipped", history[1][-2]["content"])
+
+    def test_legacy_history_repaired_without_replaying_tools(self):
+        session = self.session(execution_mode="folder", double_check=False)
+        calls = [tool("list"), tool("finish", summary="done"), tool("git_status")]
+        old = [
+            {"role": "system", "content": "system"}, {"role": "user", "content": "test"},
+            {"role": "assistant", "tool_calls": calls, "content": ""},
+            {"role": "tool", "tool_call_id": "list", "content": "files"},
+            {"role": "user", "content": "steer"},
+            {"role": "tool", "tool_call_id": "finish", "content": "accepted"},
+        ]
+        (session.session_dir / "messages.json").write_text(json.dumps(old))
+        resumed = self.session(execution_mode="folder")
+        self.assertEqual([m["role"] for m in resumed.messages[3:]], ["tool", "tool", "tool", "user"])
+        self.assertEqual(resumed.messages[3], old[3])
+        self.assertEqual(resumed.messages[4], old[5])
+        self.assertEqual(resumed.messages[5]["tool_call_id"], "git_status")
+        self.assertEqual(resumed.messages[-1], old[4])
+
+    def test_hidden_http_cannot_run_from_model(self):
+        session = self.session(execution_mode="folder", agent_mode="plan", double_check=False)
+        request = tool("http", method="POST", url="https://example.invalid")
+        with patch("wrapper.call_llm", side_effect=[reply("", request), reply("done")]), \
+                patch.object(session.runtime.control, "request") as transport:
+            result = session.send("test")
+        transport.assert_not_called()
+        self.assertTrue(result["tool_trace"][0]["error"])
+        self.assertIn("Unknown tool", session.messages[-2]["content"])
+
+    def test_max_steps_preserves_last_reply(self):
+        session = self.session(execution_mode="folder", max_steps=1)
+        with patch("wrapper.call_llm", return_value=reply("", tool("list"))):
+            result = session.send("test")
+        self.assertEqual(result["status"], "max_steps_reached")
+        saved = json.loads((session.session_dir / "messages.json").read_text())
+        self.assertEqual(saved[-1], {"role": "assistant", "content": result["summary"]})
+
+    def test_parallel_readers_preserve_order_and_plan_mode(self):
+        session = self.session(execution_mode="folder", agent_mode="plan", double_check=False)
+        barrier = threading.Barrier(2)
+
+        def worker(**kwargs):
+            barrier.wait(timeout=2)
+            return kwargs["task"]
+
+        calls = [tool("invoke_subagent", task="first"), tool("invoke_subagent", task="second"),
+                 tool("finish", status="completed", summary="done")]
+        with patch("wrapper.call_llm", return_value=reply("", *calls)), \
+                patch.object(session, "spawn_subagent", side_effect=worker), \
+                patch.dict(os.environ, {"MINIK_MAX_PARALLEL_WORKERS": "2"}):
+            result = session.send("test")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([m["content"] for m in session.messages[-4:-2]], ["first", "second"])
+
+    def test_interrupted_batch_closes_all_calls(self):
+        session = self.session(execution_mode="folder")
+        calls = [tool("list"), tool("timestamp"), tool("write", path="skipped", content="bad")]
+        with patch("wrapper.call_llm", return_value=reply("", *calls)), \
+                patch.object(session.runtime, "dispatch", side_effect=[("listed", 0), wrapper.RunCancelledError()]):
+            result = session.send("test")
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual([m["content"] for m in session.messages[-3:]], ["listed", "stopped", "stopped"])
+        self.assertEqual([m["tool_call_id"] for m in session.messages[-3:]], [call["id"] for call in calls])
+
+    def test_rejected_finish_allows_repair(self):
+        session = self.session(execution_mode="folder", double_check=False)
+        calls = [tool("finish", status="completed", summary="too early"), tool("write", path="fixed", content="ok")]
+        with patch("wrapper.call_llm", side_effect=[reply("", *calls), reply("fixed")]), \
+                patch("wrapper.verify_before_finish", return_value=(False, "needs repair", [])):
+            result = session.send("test")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual((session.workspace_dir / "fixed").read_text(), "ok")
+        self.assertIn("needs repair", session.messages[-3]["content"])
+
+    def test_docker_unavailable_fails_closed(self):
+        for value in (None, "0"):
+            with self.subTest(value=value):
+                if value is None:
+                    os.environ.pop("ALLOW_FOLDER_FALLBACK", None)
+                else:
+                    os.environ["ALLOW_FOLDER_FALLBACK"] = value
+                session = self.session()
+                with patch("simple_robust_tools.docker_available", return_value=False), \
+                        patch.object(session.runtime.control, "run") as run:
+                    self.assertIn("ERROR", session.runtime.run_shell_command("pwd"))
+                    self.assertEqual(session.runtime.execution_mode, "docker")
+                    run.assert_not_called()
+                    self.assertIn("ERROR", session.spawn_subagent("reader", "inspect"))
+                    run.assert_not_called()
+
+    def test_failed_docker_start_and_mode_switch(self):
+        session = self.session(execution_mode="folder")
+        runtime = session.runtime
+        runtime.docker_image = "test"
+        failed = subprocess.CompletedProcess([], 1, "", "failed")
+        with patch("simple_robust_tools.docker_available", return_value=True), \
+                patch.object(runtime.control, "run", return_value=failed) as run:
+            self.assertEqual(session.send("/docker")["status"], "error")
+            self.assertEqual(runtime.execution_mode, "docker")
+            self.assertIn("ERROR", runtime.run_shell_command("pwd"))
+            self.assertTrue(all(c.args[0][:2] == ["docker", "run"] for c in run.call_args_list))
+
+    def test_explicit_host_fallback(self):
+        os.environ["ALLOW_FOLDER_FALLBACK"] = "1"
+        runtime = self.session().runtime
+        with patch("simple_robust_tools.docker_available", return_value=False):
+            result = runtime.run_shell_command("pwd")
+            if "requires Linux bubblewrap" not in result and "bwrap:" not in result:
+                self.assertIn("Return Code: 0", result)
+        self.assertEqual(runtime.execution_mode, "folder")
+
+    def test_access_scope_and_command_environment(self):
+        runtime = self.session(execution_mode="folder").runtime
+        outside = self.root / "outside"
+        outside.write_text("outside")
+        self.assertIn("PERMISSION_DENIED", runtime.read("../outside"))
+        self.assertIn("PERMISSION_DENIED", runtime.write("../outside", "changed"))
+        with patch.dict(os.environ, {"DEEPINFRA_API_KEY": "example-secret-key", "MINIK_TEST": "test"}):
+            result = runtime.run_shell_command("echo ok > inside; cat ../outside; echo changed > ../outside")
+            if "requires Linux bubblewrap" in result or "bwrap:" in result:
+                self.assertFalse((runtime.workspace_dir / "inside").exists())
+            else:
+                self.assertTrue((runtime.workspace_dir / "inside").is_file())
+                self.assertNotIn("STDOUT: outside", result)
+            self.assertEqual(outside.read_text(), "outside")
+            runtime.access_scope = "host"
+            self.assertIn("outside", runtime.read("../outside"))
+            result = runtime.run_shell_command('cat ../outside; echo "$DEEPINFRA_API_KEY$MINIK_TEST"')
+            self.assertIn("STDOUT: outside", result)
+            self.assertNotIn("example-secret-key", result)
+            self.assertNotIn("test", result)
+
+    def test_scope_language_and_approval_modes_survive_resume(self):
+        session = self.session(execution_mode="folder")
+        session._refresh_system_message("Türkçe yanıt ver")
+        for command in ("/access host", "/permissions strict", "/plan", "/edit"):
+            self.assertEqual(session.send(command)["status"], "completed")
+        self.assertIn(wrapper.SYSTEM_PROMPT_TR, session.messages[0]["content"])
+        resumed = self.session()
+        self.assertEqual(resumed.language, "tr")
+        self.assertEqual(resumed.runtime.access_scope, "host")
+        self.assertEqual(resumed.runtime.permission_policy, "strict")
+        self.assertEqual(resumed.send("/access unknown")["status"], "error")
+        self.assertEqual(resumed.runtime.access_scope, "host")
+        self.assertEqual(self.session(access_scope="workspace").runtime.access_scope, "workspace")
+
+    def test_skill_source_and_redirect_checks(self):
+        runtime = self.session().runtime
+        with patch.object(runtime.control, "request") as get:
+            for url in ("https://skills.sh.example.org/test/SKILL.md",
+                        "https://github.com/anthropics/skills-malicious/abc/SKILL.md",
+                        "https://skills.sh/../SKILL.md", "https://skills.sh/%2e%2e/SKILL.md",
+                        "https://skills.sh@invalid.org/safe/SKILL.md", "http://skills.sh/test/SKILL.md"):
+                self.assertIn("SECURITY_BLOCK", runtime.skill_download(url))
+            get.assert_not_called()
+            get.return_value.status_code = 302
+            get.return_value.headers = {"Location": "https://skills.sh.invalid/example/SKILL.md"}
+            self.assertIn("SECURITY_BLOCK", runtime.skill_download("demo"))
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+            self.assertFalse((runtime.workspace_dir / "SKILLS").exists())
+            self.assertEqual(tools.verified_skill_url("https://github.com/anthropics/skills/blob/main/skills/demo/SKILL.md"),
+                             ("https://raw.githubusercontent.com/anthropics/skills/main/skills/demo/SKILL.md", "demo"))
+
+    def test_bounded_reads_and_netrc_redaction(self):
+        runtime = self.session().runtime
+        file = runtime.workspace_dir / "large"
+        with file.open("wb") as stream:
+            stream.truncate(tools.MAX_FILE_BYTES + 1)
+        for read in (runtime.read, runtime.read_range, runtime.file_outline):
+            self.assertIn("exceeds", read("large"))
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(runtime.workspace_dir / "pipe")
+            self.assertIn("regular file", runtime.read("pipe"))
+        key = "example-plain-key-for-test"
+        with patch.dict(os.environ, {"SERPER_API_KEY": ""}):
+            tools._get_api_key_env_or_netrc("SERPER_API_KEY", lambda: key)
+            self.assertFalse(os.environ["SERPER_API_KEY"])
+            self.assertNotIn(key, tools.redact_secrets(key)[0])
+
+    def test_lan_models_do_not_poll_local_gpu(self):
+        governor = wrapper._LocalResourceGovernor()
+        url = "http://192.168.1.12:11434/v1"
+        with patch.object(governor, "read_gpu_vram") as gpu, patch.object(
+            governor, "read_ollama_ps", return_value=[{"name": "demo", "size_vram": 2**30}]
+        ):
+            self.assertEqual(governor.snapshot(url)["vram_used_gb"], 1)
+            governor.recommend_parallel_workers(url, 4)
+            governor.adjust_limits(url, 5000, 4000)
+            gpu.assert_not_called()
+            governor.snapshot("http://localhost:11434")
+            gpu.assert_called_once()
+
+    def test_literal_script_paths(self):
+        runtime = self.session(execution_mode="folder").runtime
+        for command, suffix, contents in (("bash", ".sh", "echo OK"), ("python3", ".py", "print('OK')")):
+            name = "a 'ş' $HOME; [x]" + suffix
+            (runtime.workspace_dir / name).write_text(contents)
+            run = runtime.run_shell_script if command == "bash" else runtime.run_python_script
+            result = run(name)
+            if "requires Linux bubblewrap" not in result and "bwrap:" not in result:
+                self.assertIn("STDOUT: OK", result)
+            runtime.execution_mode = "docker"
+            with patch.object(runtime, "run_shell_command") as shell:
+                run(name)
+                self.assertEqual(shlex.split(shell.call_args.args[0]), [command, "/workspace/" + name])
+            runtime.execution_mode = "folder"
+
+    def test_switch_aliases_and_inline_requests(self):
+        session = self.session(execution_mode="folder", double_check=False)
+        for command, attr in (("critic", "meta_cog_enabled"), ("factcheck", "fact_check_enabled"),
+                              ("turncontrol", "turn_control_enabled"), ("urgency", "urgency_enabled")):
+            for option, expected in (("false", False), ("1", True)):
+                session.send(f"/{command} {option}")
+                self.assertEqual(getattr(session, attr), expected)
+        with patch("wrapper.call_llm", return_value=reply("ok")) as llm:
+            session.send("/swarm auto inspect")
+            session.send("/fact-check verify this")
+            self.assertEqual(llm.call_count, 2)
+        self.assertEqual(session.swarm_mode, "auto")
+        self.assertTrue(session.fact_check_enabled)
+
+    def test_sudo_password_only_reaches_direct_sudo_stdin(self):
+        runtime = self.session(execution_mode="folder", access_scope="host").runtime
+        with patch.object(runtime, "_check_permission", return_value=(True, "test-password")), \
+             patch.object(runtime.control, "run", return_value=subprocess.CompletedProcess([], 0, "test-password", "")) as run:
+            output = runtime.run_shell_command("/usr/bin/sudo\tid")
+            self.assertNotIn("test-password", output)
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/sudo", "-S", "id"])
+            self.assertEqual(run.call_args.kwargs["input"], "test-password\n")
+            self.assertIn("ERROR", runtime.run_shell_command("echo hi | sudo cat"))
+            run.assert_called_once()
+
+    def test_no_host_fallback_and_no_unisolated_execution(self):
+        runtime = self.session(access_scope="host", allow_folder_fallback=True).runtime
+        with patch("simple_robust_tools.docker_available", return_value=False):
+            self.assertIn("ERROR", runtime.run_shell_command("pwd"))
+        self.assertEqual(runtime.execution_mode, "docker")
+        runtime.execution_mode = "folder"
+        runtime.access_scope = "workspace"
+        with patch("simple_robust_tools.shutil.which", return_value=None), patch.object(runtime.control, "run") as run:
+            self.assertIn("bubblewrap", runtime.run_shell_command("pwd"))
+            run.assert_not_called()
+
+    def test_duckduckgo_parser_and_public_fetch(self):
+        runtime = self.session().runtime
+        self.assertIn("blocked", runtime.web_fetch_txt("http://127.0.0.1:1/"))
+        result = tools.requests.Response()
+        result.status_code = 200
+        result._content = b'<a class="result-link" href="https://example.org">Test</a><td class="result-snippet">Sample</td>'
+        with patch.object(runtime.control, "request", return_value=result), patch("simple_robust_tools._next_search_order", return_value=["ddg"]):
+            self.assertIn("Snippet: Sample", runtime.web_search("example"))
+
+    def test_expired_deadline_skips_synthesis(self):
+        session = self.session(budget_override_s=5)
+        def expire(*args, **kwargs):
+            session._turn_deadline = time.perf_counter() - 1
+            raise wrapper.BudgetExceededError()
+        with patch("wrapper.call_llm", side_effect=expire) as llm, patch("wrapper.call_ollama_fast_chat") as fast:
+            self.assertEqual(session.send("test")["status"], "budget_reached")
+            self.assertEqual(llm.call_count, 1)
+            fast.assert_not_called()
+
+    def test_command_reserves_synthesis_time_and_persists_tool_result(self):
+        session = self.session(execution_mode="folder", access_scope="host", budget_override_s=1)
+        command = tool("run_shell_command", cmd="sleep 10")
+        with patch("wrapper.call_llm", side_effect=[reply("", command), reply("summary")]) as llm:
+            result = session.send("test")
+        self.assertEqual(result["status"], "budget_reached")
+        self.assertLess(result["metrics"]["wall_time_s"], 1.5)
+        first, final = [c.kwargs["deadline_ts"] for c in llm.call_args_list]
+        self.assertAlmostEqual(final - first, 0.15, places=4)
+        saved = json.loads((session.session_dir / "messages.json").read_text())
+        self.assertEqual(saved[-2]["tool_call_id"], command["id"])
+        self.assertEqual(saved[-1]["role"], "assistant")
+
+    def test_subagent_deadline_is_capped(self):
+        session = self.session(execution_mode="folder", budget_override_s=5, double_check=False)
+        with patch("wrapper.call_llm", side_effect=[reply("", tool("invoke_subagent", task="inspect")),
+                                                   reply("worker"), reply("complete")]) as llm:
+            session.send("inspect")
+        parent, child = [c.kwargs["deadline_ts"] for c in llm.call_args_list[:2]]
+        self.assertLess(child, parent)
+
+    def test_permission_wait_expires(self):
+        runtime = self.session(execution_mode="folder", permission_policy="strict").runtime
+        runtime.control.deadline = time.perf_counter() + 0.1
+        with self.assertRaises(tools.BudgetExceededError):
+            runtime.dispatch("write", {"path": "test", "content": "test"})
+        self.assertFalse((runtime.permission_dir / "PERMISSION_REQUEST.json").exists())
+        self.assertFalse((runtime.workspace_dir / "test").exists())
+
+    def test_web_stop_and_delete_join_workers(self):
+        for delete in (False, True):
+            with self.subTest(delete=delete):
+                session = self.session(execution_mode="folder", access_scope="host", budget_enabled=False)
+                key = "test:chat"
+                server._SESSIONS[key] = session
+                self.addCleanup(server._SESSIONS.pop, key, None)
+                started = threading.Event()
+                launch = subprocess.Popen
+
+                def start_process(*args, launch=launch, started=started, **kwargs):
+                    proc = launch(*args, **kwargs)
+                    started.set()
+                    return proc
+
+                with patch("subprocess.Popen", side_effect=start_process), \
+                        patch("wrapper.call_llm", return_value=reply("", tool("run_shell_command", cmd="sleep 10"))):
+                    server._queue_turn(key, session, "test")
+                    self.assertTrue(started.wait(2))
+                    worker = server._WORKERS[key]
+                    start = time.perf_counter()
+                    self.assertTrue(server._stop_session(key, delete=session.session_dir if delete else None))
+                    self.assertLess(time.perf_counter() - start, 2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertNotIn(key, server._WORKERS)
+                    self.assertEqual(session.session_dir.exists(), not delete)
+                    self.assertEqual(session.status, "idle")
+
+    def test_slow_http_body_respects_deadline(self):
+        release = threading.Event()
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"partial")
+                release.wait(5)
+
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            runtime = self.session(execution_mode="folder").runtime
+            start = time.perf_counter()
+            runtime.control.deadline = start + 0.5
+            with self.assertRaises(tools.BudgetExceededError):
+                runtime.http("GET", f"http://127.0.0.1:{http.server_port}/")
+            self.assertLess(time.perf_counter() - start, 1.5)
+        finally:
+            release.set()
+            http.shutdown()
+            thread.join()
+            http.server_close()
