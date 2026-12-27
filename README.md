@@ -179,12 +179,12 @@ To eliminate single-provider rate limits and hangs during parallel research swar
 
 ## See It in Action
 
-### Budget- & Urgency-Controlled, Meta-Cognitively Checked Outcome (`v3.1`, Local `lfm3:latest`, `$0.00`)
+### Budget and urgency in a research session
 
-A live local GPU run (`lfm3:latest`, `36.4%` VRAM at `94.5 t/s`, `$0.000000` cost) with **`Meta-Cog: ON`**, **`Fact-Check: ON`**, **`Urgency: ON`**, **`Turn-Ctrl: ON`**, **`Verify: ON`**, and a **`60s` wall-clock `/budget`**. After the prior turn halted cleanly at `budget_reached`, the follow-up converged under `/urgency` compression in **`38.77s`** with `🔵` intent narration, a single foldable tool tray (`<ui-show-trimmed>`), `Double-check OK`, and a cross-checked bilingual briefing.
+This run used `gemini-4-neon-low` with a **200-second wall-clock budget** and a separate **200-step limit**. Meta-Cog flagged off-topic searches and suggested more focused checks. With the time budget running low, Minik-Ajan switched to final synthesis and returned a Turkish briefing in **185.9 seconds**. The report marks claims that still needed evidence as `[UNVERIFIED]`.
 
 <p align="center">
-  <img src="screenshots/v31_budget_urgency_metacog_live.jpg" alt="Minik-Ajan v3.1 live Web Control Center showing a successful 60s budget- and urgency-controlled, meta-cognitively checked run on local lfm3:latest" width="92%" />
+  <img src="screenshots/v31_budget_urgency_metacog_live.jpg" alt="Minik-Ajan research chat showing a 200-second budget, urgency controls, progress warnings, a Turkish briefing and budget_reached telemetry at 185.9 seconds" width="100%" />
 </p>
 
 ### Compact v3.0 Showcase — Autonomous Street Fighter II Netplay Build (`DeepSeek-V4.1-Flash`, `~$0.058`)
