@@ -1867,11 +1867,12 @@ def _build_registry() -> dict[str, ToolSpec]:
         ),
         _tool(
             "finish",
-            "End the current turn with a concise factual response. Use completed when verified, "
+            "End the current turn. Put the full user-facing answer in assistant content or in summary. "
+            "Use completed when verified, "
             "or failed/blocked when the task cannot be completed.",
             {
                 "status": {"type": "string", "enum": ["completed", "failed", "blocked"]},
-                "summary": {"type": "string", "description": "Concise factual response citing verified evidence."},
+                "summary": {"type": "string", "description": "Full answer if assistant content is empty or only a progress line."},
             },
             ["status", "summary"],
             permission="session",

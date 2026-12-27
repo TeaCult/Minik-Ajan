@@ -166,6 +166,27 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
         self.assertTrue(all("Skipped" in m["content"] for m in saved[5:-1]))
         self.assertEqual(saved[-1], {"role": "assistant", "content": result["summary"]})
 
+    def test_finish_delivers_full_answer_in_chat(self):
+        report = "🔵 **Reporting findings in order to answer your request.**\n\n# Briefing\n\n" + "Detailed findings.\n\n" * 500
+        finish = tool("finish", status="completed", summary="Report delivered.")
+        session = self.session(execution_mode="folder", double_check=True)
+        with patch("wrapper.call_llm", side_effect=[reply("", tool("list")), reply(report, finish)]), \
+                patch("internal_tools.review.audit_goal_achievement", return_value=(True, "ok", {})) as audit:
+            result = session.send("Show the full report here")
+        self.assertEqual(audit.call_args.args[1], report.strip())
+        self.assertEqual(result["summary"], report.strip())
+        self.assertEqual(session.messages[-1]["content"], report.strip())
+        events = [json.loads(line) for line in (session.session_dir / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["text"] for e in events if e["type"] == "assistant"], [report.strip()])
+
+    def test_finish_uses_summary_for_progress_or_json_call(self):
+        args = {"status": "completed", "summary": "The result is 42."}
+        for response in (reply("🔵 **Finalizing.**", tool("finish", **args)),
+                         reply(json.dumps({"tool": "finish", "args": args}))):
+            with self.subTest(response=response), patch("wrapper.call_llm", return_value=response):
+                result = self.session(execution_mode="folder", double_check=False).send("test")
+            self.assertTrue(result["summary"].endswith(args["summary"]))
+
     def test_steering_follows_entire_batch(self):
         session = self.session(execution_mode="folder", double_check=False)
         calls = [tool("list"), tool("finish", summary="early"), tool("git_status")]

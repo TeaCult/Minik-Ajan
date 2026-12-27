@@ -193,6 +193,16 @@ class _ToolLoopGuard:
         return None
 
 
+def response_parts(message: dict) -> tuple[str, list[dict[str, Any]]]:
+    """Keep native assistant text separate from JSON used as a fallback tool call."""
+    content = (message.get("content") or "").strip()
+    calls = message.get("tool_calls")
+    if calls:
+        return content, calls
+    calls = _extract_fallback_tool_calls(content)
+    return ("" if calls else content), calls
+
+
 def _extract_fallback_tool_calls(content: str) -> list[dict[str, Any]]:
     if not content or "{" not in content:
         return []

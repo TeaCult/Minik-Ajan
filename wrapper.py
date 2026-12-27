@@ -46,7 +46,7 @@ load_dotenv_simple()
 
 from internal_tools.llm import call_llm, call_ollama_fast_chat, is_local_endpoint  # noqa: E402
 from internal_tools.turn import (  # noqa: E402
-    _Turn, _ToolCall, _messages_char_len, _extract_fallback_tool_calls, parse_tool_calls,
+    _Turn, _ToolCall, _messages_char_len, response_parts, parse_tool_calls,
     _parse_tool_args as _parse_tool_args,  # Harbor adapter compatibility
     compact_messages, verify_before_finish, _synthesize_intent_line, _ensure_reply_intent_header,
 )
@@ -618,7 +618,12 @@ class AgentSession:
     def _finish(self, turn: _Turn, args: dict, draft: str) -> tuple[str, tuple[str, str] | None]:
         """A rejected finish leaves the model free to repair its work in this batch."""
         status = str(args.get("status", "completed")).lower()
-        summary = str(args.get("summary", "")).strip() or draft or "Completed."
+        # A model can send the entire answer in content and a receipt in finish.
+        # A lone progress line, on the other hand, needs the tool's summary.
+        first, _, rest = draft.partition("\n")
+        intent_only = not rest.strip() and (first.startswith("🔵") or " in order to " in first.lower())
+        answer = "" if intent_only else draft
+        summary = answer or str(args.get("summary", "")).strip() or draft or "Completed."
         if status not in ("completed", "failed", "blocked"):
             return "ERROR: Invalid finish status.", None
         if status == "completed" and self.runtime.agent_mode == "edit":
@@ -948,9 +953,8 @@ class AgentSession:
         if not choices:
             return "error", "Empty choices from LLM."
         message = choices[0].get("message") or {}
-        content = (message.get("content") or "").strip()
+        content, calls = response_parts(message)
         reasoning = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
-        calls = message.get("tool_calls") or _extract_fallback_tool_calls(content)
         assistant = {"role": "assistant", "content": content}
         if calls:
             assistant["tool_calls"] = calls
