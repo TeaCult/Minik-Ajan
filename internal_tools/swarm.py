@@ -23,6 +23,7 @@ def spawn_subagent(
     access: str = "read_only",
     max_steps: int = 12,
     budget_s: int | None = None,
+    model: str = "",
 ) -> str:
     """Run an isolated team member inheriting parent's workspace, container, and permission policy (never escalating)."""
     # Security invariant: team member can NEVER escalate to edit if parent is in /plan mode!
@@ -32,7 +33,16 @@ def spawn_subagent(
         ok, info = session.runtime.ensure_docker_container()
         if not ok:
             return info
-    worker = {"worker_id": uuid.uuid4().hex, "role": role}
+    # Only the user can opt a session into a second provider or subscription.
+    main = f"{session.cfg['provider']} {session.cfg['model']}"
+    selected = session.worker_model or main
+    if model:
+        if model in ("main", main, session.cfg["model"]):
+            selected = main
+        elif model not in ("worker", selected, selected.split(" ", 1)[1]):
+            return "ERROR: Choose the main or configured worker model."
+    provider, model_id = selected.split(" ", 1)
+    worker = {"worker_id": uuid.uuid4().hex, "role": role, "model": selected}
     session.emit(
         "team",
         f"Spawning team member [{role}] (access={eff_mode}, perm={session.runtime.permission_policy}, budget={budget_s or 'auto'}s): {task[:140]}",
@@ -47,8 +57,8 @@ def spawn_subagent(
         permission_policy=session.runtime.permission_policy,
         access_scope=session.runtime.access_scope,
         permissions=session.runtime.control.permissions,
-        provider=session.cfg["provider"],
-        model=session.cfg["model"],
+        provider=provider,
+        model=model_id,
         max_steps=min(max(3, int(max_steps)), 20),
         allow_subagents=False,
         allow_folder_fallback=False,
@@ -199,6 +209,7 @@ def run_worker(session: AgentSession, args: dict[str, Any], *, parallel: bool = 
             access=str(args.get("access", "read_only")),
             max_steps=int(args.get("max_steps", 8 if parallel else 12)),
             budget_s=budget,
+            model=str(args.get("model") or ""),
         )
     except (BudgetExceededError, RunCancelledError):
         raise

@@ -620,6 +620,49 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
                     self.assertEqual(session.session_dir.exists(), not delete)
                     self.assertEqual(session.status, "idle")
 
+    def test_model_selection_persists_and_workers_use_only_selected_providers(self):
+        from internal_tools import models
+
+        with patch("wrapper.resolve_llm_provider", side_effect=tools.resolve_llm_provider), \
+                patch.object(models, "_ollama_models", return_value=["qwen3:4b", "lfm3:latest"]), \
+                patch.object(models.shutil, "which", return_value="/bin/test"):
+            session = self.session(execution_mode="folder")
+            session.send("/model ollama qwen3:4b")
+            session.send("/model worker codex sol")
+            self.assertEqual(session.send("/model ollama missing")["status"], "error")
+            restored = self.session()
+            self.assertEqual(restored.cfg["model"], "qwen3:4b")
+            self.assertEqual(restored.worker_model, "codex sol")
+            with patch("wrapper.call_llm", return_value=reply("done")) as call:
+                restored.spawn_subagent("Researcher", "check")
+                restored.spawn_subagent("Reviewer", "review", model="main")
+                denied = restored.spawn_subagent("Other", "check", model="agy helium")
+            self.assertIn("ERROR", denied)
+            self.assertEqual([c.args[2]["provider"] for c in call.call_args_list], ["codex", "ollama"])
+            self.assertEqual(restored.cfg["provider"], "ollama")
+            restored.send("/model worker inherit")
+            self.assertEqual(self.session().worker_model, "")
+
+    def test_ollama_without_key_and_askai_one_shot(self):
+        from internal_tools import llm
+
+        cfg = tools.resolve_llm_provider("ollama", "qwen3:4b")
+        headers, payload = llm._model_request(cfg, [], wrapper.BASE_TOOL_SCHEMAS, 512, 0.2)
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(payload["model"], "qwen3:4b")
+        self.assertEqual(payload["tool_choice"], "auto")
+        result = subprocess.CompletedProcess([], 0, "ready", "input tokens=123 | output tokens=9")
+        messages = [{"role": "system", "content": "unrelated fixed context"}, {"role": "user", "content": "check"}]
+        with patch.object(tools.TurnControl, "run", return_value=result) as run:
+            response, _ = llm.call_llm(messages, wrapper.BASE_TOOL_SCHEMAS, tools.resolve_llm_provider("agy", "helium"))
+        self.assertEqual(response["usage"]["total_tokens"], 132)
+        self.assertEqual(response["choices"][0]["message"]["content"], "ready")
+        self.assertIn("--oneturn", run.call_args.args[0])
+        self.assertIn("--no-files", run.call_args.args[0])
+        self.assertIn("--no-web", run.call_args.args[0])
+        self.assertNotIn("unrelated fixed context", run.call_args.kwargs["input"])
+        self.assertNotIn("check", run.call_args.args[0])
+
     def test_model_retry_and_cancellation(self):
         from internal_tools import llm
 

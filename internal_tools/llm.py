@@ -177,13 +177,15 @@ def _retry_delay(headers: dict, default: float) -> float:
 
 def _model_request(cfg: dict, messages: list[dict], tools: list[dict], max_tokens: int, temperature: float) -> tuple[dict, dict]:
     api_key = cfg.get("api_key", "").strip()
-    if not api_key:
+    if not api_key and cfg.get("provider") != "ollama":
         raise RuntimeError(
             f"Missing API key for provider '{cfg.get('provider')}'. "
             "Add it to ~/.netrc (api.deepseek.com, api.deepinfra.com, or openrouter.ai) or config.env."
         )
 
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     if cfg.get("provider") == "openrouter":
         headers["HTTP-Referer"] = "https://github.com/TeaCult/Minik-Ajan"
         headers["X-Title"] = "Minik-Ajan v3"
@@ -213,8 +215,12 @@ def call_llm(
     max_attempts: int | None = None,
 ) -> tuple[dict[str, Any], float]:
     """Call OpenAI-compatible chat/completions with socket-closing cancel, hard deadline, and bounded retries; returns (json, elapsed_ms)."""
-    headers, payload = _model_request(cfg, messages, tools, max_tokens, temperature)
     control = _control(cancel_event, deadline_ts)
+    if cfg.get("provider") in ("codex", "agy"):
+        from .models import askai_call
+
+        return askai_call(cfg, messages, tools, control, control.limit(timeout))
+    headers, payload = _model_request(cfg, messages, tools, max_tokens, temperature)
     backoffs = (2.0, 4.0, 8.0, 15.0, 25.0, 35.0, 45.0)
     if max_attempts is not None:
         backoffs = backoffs[:max(1, int(max_attempts))]

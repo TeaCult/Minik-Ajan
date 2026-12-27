@@ -72,7 +72,7 @@ def run_learn(session: AgentSession, arg_str: str) -> str:
     else:
         prompt = (
             f"Distill the lessons and reusable workflow below into a concise SKILL.md named '{raw_name}'.\n"
-            "Output ONLY valid Markdown starting with YAML frontmatter (`---\\nname: ...\\ndescription: ...\\n---`).\n"
+            "Output ONLY valid Markdown starting with YAML frontmatter (`---\nname: ...\ndescription: ...\n---`).\n"
             f"Extra user notes: {extra or '(none)'}\n\nRecent session:\n{transcript[:4000]}"
         )
         try:
@@ -96,7 +96,7 @@ def _help(session: AgentSession) -> dict:
     skills = ", ".join("/" + name for name in sorted(session.runtime.skills.index))
     return session._slash(
         "Modes: /plan, /edit, /docker, /folder, /permissions [auto|ask|strict], /access [workspace|ask|host]\n"
-        "Controls: /steps, /limit, /budget [off|auto|seconds], /verify, /gpu, /meta-cog, /fact-check, "
+        "Controls: /model [provider model], /model worker [provider model|inherit], /steps, /limit, /budget [off|auto|seconds], /verify, /gpu, /meta-cog, /fact-check, "
         "/urgency, /turn-control, /swarm-research [on|auto|off]\n"
         "Session: /status, /stop, /compact, /new, /pack, /teamwork <goal>\n"
         "Memory: /remember <note>, /memory, /forget <keyword>\n"
@@ -116,7 +116,7 @@ def _status(session: AgentSession) -> dict:
     return session._slash(
         f"mode={runtime.execution_mode} (container={runtime.container_name or 'lazy'}) | "
         f"agent={runtime.agent_mode} | perm={runtime.permission_policy} | access={runtime.access_scope} | "
-        f"provider={session.cfg['provider']}/{session.cfg['model']} | "
+        f"provider={session.cfg['provider']}/{session.cfg['model']} | workers={session.worker_model or 'inherit'} | "
         f"meta-cog={'ON' if session.meta_cog_enabled else 'OFF'} | fact-check={'ON' if session.fact_check_enabled else 'OFF'} | "
         f"urgency={'ON' if session.urgency_enabled else 'OFF'} | budget={_budget_label(session)} | "
         f"swarm={session.swarm_mode.upper()} | turn-ctrl={'ON' if session.turn_control_enabled else 'OFF'} | "
@@ -124,6 +124,37 @@ def _status(session: AgentSession) -> dict:
         f"pinned_skills={list(runtime.skills.pinned)} | "
         f"msgs={len(session.messages)} | tok={totals['total_tokens']} | cost=${totals['estimated_cost_usd']:.5f}"
     )
+
+
+def _model(session: AgentSession, value: str) -> dict:
+    from .models import model_catalog, model_choice
+
+    current = f"{session.cfg['provider']} {session.cfg['model']}"
+    if not value:
+        choices = ["- " + provider + " " + ", ".join(names) for provider, names in model_catalog().items()]
+        return session._slash(
+            f"Main: {current} | Workers: {session.worker_model or 'inherit'}\n"
+            "Use /model <provider> [model], /model default, or /model worker <provider> [model]. Reset workers with /model worker inherit.\n"
+            + "\n".join(choices)
+        )
+    worker = value.lower().startswith("worker ")
+    choice = value.split(None, 1)[1] if worker else value
+    if worker and choice.lower() == "inherit":
+        session.worker_model = ""
+        label = "inherit"
+    else:
+        try:
+            cfg = model_choice(choice)
+        except ValueError as exc:
+            return session._slash(str(exc), "error")
+        label = f"{cfg['provider']} {cfg['model']}"
+        if worker:
+            session.worker_model = label
+        else:
+            session.cfg = cfg
+            session._resource_snapshot = {}
+    session._save_state()
+    return session._slash(f"{'Workers' if worker else 'Main model'}: {label}")
 
 
 def _budget_label(session: AgentSession) -> str:
@@ -257,6 +288,7 @@ _COMMANDS = {
     "help": lambda session, _: _help(session),
     "status": lambda session, _: _status(session),
     "budget": _budget,
+    "model": _model,
     "compact": lambda session, _: _compact(session),
     "new": lambda session, _: _new(session),
     "stop": lambda session, _: _stop(session),
@@ -266,8 +298,18 @@ _COMMANDS = {
     "pack": lambda session, arg: session._slash(pack_deliverables(session, zip_name=arg or "PAYLOAD.zip")),
     "learn": lambda session, arg: session._slash(run_learn(session, arg)),
     "teamwork": lambda session, arg: session.run_teamwork(arg),
+    "steps": _steps,
+    "limit": _limit,
 }
 _ALIASES = {"?": "help", "abort": "stop", "cancel": "stop"}
+
+
+def command_names() -> list[str]:
+    """The browser completes the same commands and aliases that the router accepts."""
+    from wrapper import AgentSession
+
+    return sorted(set(_COMMANDS) | set(_ALIASES) | set(AgentSession._SWITCHES) | set(AgentSession._ALIASES)
+                  | {"plan", "edit", "docker", "folder", "permissions", "access"})
 
 
 def handle_slash_command(session: AgentSession, raw: str) -> tuple[bool, dict[str, Any] | None]:
@@ -287,8 +329,4 @@ def handle_slash_command(session: AgentSession, raw: str) -> tuple[bool, dict[st
         return True, _runtime_mode(session, cmd)
     if cmd in ("permissions", "access"):
         return True, _permission(session, cmd, rest)
-    if cmd == "steps":
-        return True, _steps(session, rest)
-    if cmd == "limit":
-        return True, _limit(session, rest)
     return True, _skill(session, cmd, rest)

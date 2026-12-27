@@ -266,10 +266,26 @@ def get_deepseek_api_key_from_netrc() -> str:
     return get_api_key_from_netrc(("api.deepseek.com", "deepseek.com", "deepseek"))
 
 
+MODEL_DEFAULTS = {
+    "deepseek": "deepseek-flash",
+    "deepinfra": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "openrouter": "@preset/deepseek-flash-fast",
+    "ollama": "lfm3:latest",
+    "codex": "sol",
+    "agy": "helium",
+}
+
+
 def resolve_llm_provider(provider_override: str = "", model_override: str = "") -> dict[str, str]:
     """Select active OpenAI-compatible provider (DeepSeek, DeepInfra, or OpenRouter) without exposing secrets."""
     prov = (provider_override or os.getenv("LLM_PROVIDER", "")).strip().lower()
     model = (model_override or os.getenv("MODEL_NAME", "")).strip()
+    if prov in ("ollama", "codex", "agy"):
+        url = ""
+        if prov == "ollama":
+            base = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+            url = base.removesuffix("/v1/chat/completions").removesuffix("/v1") + "/v1/chat/completions"
+        return {"provider": prov, "model": model or MODEL_DEFAULTS[prov], "url": url, "api_key": ""}
     ds_key = _get_api_key_env_or_netrc("DEEPSEEK_API_KEY", get_deepseek_api_key_from_netrc)
     di_key = _get_api_key_env_or_netrc("DEEPINFRA_API_KEY", get_deepinfra_api_key_from_netrc)
     or_key = _get_api_key_env_or_netrc("OPENROUTER_API_KEY", get_openrouter_api_key_from_netrc)
@@ -285,19 +301,19 @@ def resolve_llm_provider(provider_override: str = "", model_override: str = "") 
             prov = "deepinfra"
 
     defaults = {
-        "deepseek": ("https://api.deepseek.com/v1", ds_key, "deepseek-flash"),
-        "deepinfra": ("https://api.deepinfra.com/v1/openai", di_key, "deepseek-ai/DeepSeek-V4.1-Flash"),
-        "openrouter": ("https://openrouter.ai/api/v1", or_key, "@preset/deepseek-flash-fast"),
+        "deepseek": ("https://api.deepseek.com/v1", ds_key),
+        "deepinfra": ("https://api.deepinfra.com/v1/openai", di_key),
+        "openrouter": ("https://openrouter.ai/api/v1", or_key),
     }
     if prov not in defaults:
         prov = "openrouter"
-    url, key, default_model = defaults[prov]
+    url, key = defaults[prov]
     base = os.getenv(f"{prov.upper()}_URL", url).rstrip("/")
     return {
         "provider": prov,
         "url": base if base.endswith("/chat/completions") else base + "/chat/completions",
         "api_key": key,
-        "model": model or default_model,
+        "model": model or MODEL_DEFAULTS[prov],
     }
 
 
@@ -1861,6 +1877,7 @@ def _build_registry() -> dict[str, ToolSpec]:
                 "task": {"type": "string", "description": "Clear actionable subtask for the team member."},
                 "access": {"type": "string", "enum": ["read_only", "edit"], "default": "read_only"},
                 "max_steps": {"type": "integer", "default": 12},
+                "model": {"type": "string", "description": "Use 'main' or 'worker' to choose between the user's configured models. Omit to use the worker default."},
             },
             ["role", "task"],
             permission="session",

@@ -40,7 +40,7 @@ from simple_robust_tools import (  # noqa: E402
     TOOL_REGISTRY,
     ToolRuntime,
     load_dotenv_simple,
-    resolve_llm_provider,
+    MODEL_DEFAULTS, resolve_llm_provider,
 )
 
 load_dotenv_simple()
@@ -140,6 +140,7 @@ class AgentSession:
         access_scope: str | None = None,
         permissions: PermissionQueue | None = None,
         gpu_monitoring: bool | None = None,
+        worker_model: str = "",
     ):
         self.session_id = session_id or f"chat_{uuid.uuid4().hex[:8]}"
         self.user_id = re.sub(r"[^a-zA-Z0-9_-]", "", user_id or "local") or "local"
@@ -169,6 +170,8 @@ class AgentSession:
         self.max_steps = max_steps
         self.allow_subagents = allow_subagents
         self.cfg = resolve_llm_provider(provider_override=provider, model_override=model)
+        self.worker_model = worker_model
+        self._explicit_model = bool(provider or model)
         self.language = detect_language("")
         self.runtime = ToolRuntime(
             workspace_dir=self.workspace_dir,
@@ -394,6 +397,9 @@ class AgentSession:
 
     def _restore_settings(self, state: dict) -> None:
         self.title = state.get("title", self.title)
+        if not self._explicit_model and state.get("provider") in MODEL_DEFAULTS and state.get("model"):
+            self.cfg = resolve_llm_provider(state["provider"], state["model"])
+        self.worker_model = state.get("worker_model", self.worker_model)
         for name, options in self._RUNTIME_SETTINGS.items():
             if state.get(name) in options:
                 setattr(self.runtime, name, state[name])
@@ -460,6 +466,7 @@ class AgentSession:
             "language": self.language,
             "provider": self.cfg["provider"],
             "model": self.cfg["model"],
+            "worker_model": self.worker_model,
             "status": self.status,
             "pinned_skills": list(self.runtime.skills.pinned.keys()),
             "available_skills": sorted(self.runtime.skills.index),
@@ -587,10 +594,10 @@ class AgentSession:
             self.messages.insert(0, sys_msg)
 
     def spawn_subagent(self, role: str, task: str, access: str = "read_only", max_steps: int = 12,
-                       budget_s: int | None = None) -> str:
+                       budget_s: int | None = None, model: str = "") -> str:
         from internal_tools.swarm import spawn_subagent
 
-        return spawn_subagent(self, role, task, access, max_steps, budget_s)
+        return spawn_subagent(self, role, task, access, max_steps, budget_s, model)
 
     def run_teamwork(self, goal: str) -> dict[str, Any]:
         if not self.allow_subagents:
@@ -1122,7 +1129,7 @@ def add_session_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--agent-mode", choices=["edit", "plan"], default="edit", help="Initial agent mode (edit or read-only plan).")
     parser.add_argument("--access", choices=ACCESS_MODES, help="Filesystem scope (default: workspace).")
     parser.add_argument("--permission", choices=["auto", "ask", "strict"], default=os.getenv("AGENT_PERMISSION_POLICY", "auto"))
-    parser.add_argument("--provider", default="", help="Provider override: deepseek, deepinfra, or openrouter.")
+    parser.add_argument("--provider", default="", help="Provider override: deepseek, deepinfra, openrouter, ollama, codex or agy.")
     parser.add_argument("--model", default="", help="Model slug override.")
     parser.add_argument("--max-steps", type=int, default=int(os.getenv("MAX_STEPS", "25")))
 

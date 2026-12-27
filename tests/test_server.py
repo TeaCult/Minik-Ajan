@@ -235,6 +235,17 @@ class ServerPolicyTests(unittest.TestCase):
                 conn.close()
         self.request("DELETE", path)
 
+    def test_model_catalog_is_authenticated_and_credential_free(self):
+        self.assertEqual(self.request("GET", "/api/models")[0], 401)
+        self.register()
+        with patch("internal_tools.models.model_catalog", return_value={"ollama": ["local:latest"]}):
+            status, data = self.request("GET", "/api/models")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["models"], {"ollama": ["local:latest"]})
+        self.assertIn("model", data["commands"])
+        self.assertIn("meta-cog", data["commands"])
+        self.assertEqual(set(data), {"commands", "models"})
+
     def test_full_transcript_and_edit_branch(self):
         self.register()
         state = self.create(execution_mode="folder", max_steps=500)

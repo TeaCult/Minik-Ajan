@@ -114,6 +114,15 @@ The final 15% of a timed turn is reserved for synthesis. Tools, model calls, ret
 
 ---
 
+## Model selection
+
+Use the **Main model** and **Worker model** menus or type \`/model\` to list choices. Each chat saves both selections. Type a slash command or skill prefix, use the arrow keys to select a suggestion, and press Tab to complete it. Escape closes the list.
+
+- \`/model ollama qwen3:4b\` selects an installed Ollama model. Use a model that supports tool calls. Set \`OLLAMA_URL\` for a different Ollama server.
+- \`/model deepinfra deepseek-ai/DeepSeek-V4.1-Flash\` selects a cloud model. DeepSeek and OpenRouter also accept explicit model IDs.
+- \`/model codex sol\` or \`/model agy helium\` uses the local AskAI executable with the corresponding signed-in CLI. Install AskAI and the chosen CLI on the server's PATH. These one-shot calls receive the current task, a compact tool list and recent context. Minik-Ajan runs requested tools under the chat's permissions. Subscription limits still apply.
+- \`/model worker agy helium\` gives workers a separate model. Use \`/model worker inherit\` to follow the main selection and \`/model default\` to restore the configured main model. Set models between turns.
+
 ## Session Controls
 
 A turn starts with a user message. Each step is a model call that can request several tools or launch a batch of workers. The parent step limit and elapsed time limit are independent. Set them between turns with \`/steps 500\` and \`/budget 5m\`, or disable either with \`off\`. Parallel workers usually get 8 steps each, sequential workers 12, with a maximum of 20. They share the parent deadline and can have shorter deadlines.
@@ -305,9 +314,8 @@ OLLAMA_NUM_PARALLEL=6 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_KV_CACHE_TYPE=q8_0 \
   ollama serve
 
 # Terminal 2: Point Minik-Ajan at your local Ollama OpenAI-compatible endpoint
-LLM_PROVIDER=deepinfra \
-DEEPINFRA_URL=http://127.0.0.1:11434/v1 \
-DEEPINFRA_API_KEY=ollama \
+LLM_PROVIDER=ollama \
+OLLAMA_URL=http://127.0.0.1:11434 \
 MODEL_NAME=lfm3:latest \
 MINIK_SWARM_MODE=auto MINIK_GPU_MONITOR=1 \
 MINIK_PORT=8090 \
@@ -356,6 +364,7 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | `/meta-cog [on\|off]` | Toggle 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + `steer`) |
 | `/fact-check [on\|off\|<claim>]` | Toggle the fetch URL guard and `fact-check` skill (or run a check immediately) |
 | `/urgency [on\|off]` | Toggle critical-info-first policy and `45% / 20% / 0%` compression gates |
+| `/model [provider model]` / `/model worker <provider> [model]` | List or select the main and worker models |
 | `/budget [<sec>\|auto\|off]` | Set wall-clock deadline (`30s` classic / `120s` swarm defaults, custom seconds/minutes, or `off`) |
 | `/swarm-research [on\|auto\|off]` | Control parallel `ThreadPoolExecutor` fan-out & `swarm-research` playbook |
 | `/turn-control [on\|off]` | Toggle hard failed-tool/cycle loop breaker & mandatory `🔵 <what> in order to <why>` narration |
@@ -387,7 +396,7 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | `--agent-mode <edit\|plan>` | `edit` | Initial read/write or mechanical read-only mode |
 | `--permission <auto\|ask\|strict>` | `AGENT_PERMISSION_POLICY` (`auto`) | Tool approval policy inherited by sub-agents |
 | --access <workspace\|ask\|host> | workspace | Filesystem scope for new sessions. Resumes retain their setting unless overridden. |
-| `--provider <NAME>` / `--model <ID>` | Auto-detected | Override provider (`deepseek`, `deepinfra`, `openrouter`) and model |
+| `--provider <NAME>` / `--model <ID>` | Auto-detected | Override provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model |
 | --task <TEXT> | — | Run an initial prompt. |
 | `--max-steps <N>` | `MAX_STEPS` (`25`) | Maximum agent steps per turn |
 | --session-id <ID> | Generated | Session identifier. The orchestrator resumes under SESSIONS/. |
@@ -401,7 +410,8 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `LLM_PROVIDER`, `MODEL_NAME` | Auto | Select provider (`deepseek`, `deepinfra`, `openrouter`) and model slug |
+| `LLM_PROVIDER`, `MODEL_NAME` | Auto | Select provider (`deepseek`, `deepinfra`, `openrouter`, `ollama`, `codex`, `agy`) and model slug |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server for discovery and model calls |
 | `DEEPSEEK_URL`, `DEEPINFRA_URL`, `OPENROUTER_URL` | Provider defaults | Custom OpenAI-compatible base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`) |
 | `CRITIC_MODEL` | Active `MODEL_NAME` | Dedicated model for `/meta-cog` Jev JSON health checks |
 | MINIK_META_COG, MINIK_FACT_CHECK, MINIK_GPU_MONITOR, MINIK_VERIFY | 0 | Optional review and telemetry features |

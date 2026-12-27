@@ -291,6 +291,9 @@ def _create_session(username: str, payload: dict[str, Any], history: list[dict] 
         context_limit_tokens=ctx_lim, max_steps=m_steps,
         budget_enabled=payload.get("budget_enabled"), budget_override_s=payload.get("budget_override_s"),
         swarm_mode=payload.get("swarm_mode"),
+        provider=payload.get("provider", "") if history else "",
+        model=payload.get("model", "") if history else "",
+        worker_model=payload.get("worker_model", "") if history else "",
     )
     if history:
         # Restore the visible dialogue without replaying any tool calls.
@@ -383,7 +386,7 @@ def _branch_session(user: str, sid: str, directory: Path, body: dict) -> dict:
     settings = {
         name: state[name] for name in (
             "execution_mode", "agent_mode", "max_steps", "context_limit_tokens",
-            "budget_enabled", "budget_override_s", "swarm_mode",
+            "budget_enabled", "budget_override_s", "swarm_mode", "provider", "model", "worker_model",
         ) if name in state
     }
     settings["title"] = "Edit · " + state.get("title", sid)
@@ -420,7 +423,7 @@ def _steer_turn(sess: AgentSession, text: str) -> dict[str, bool]:
     if command.startswith("/") and sess._ALIASES.get(name, name) == "meta-cog" and args in (["on"], ["off"]):
         sess._set_switch("meta-cog", args[0])
         return {"ok": True, "applied": True}
-    if command in ("/access", "/permissions", "/docker", "/folder", "/steps", "/budget"):
+    if command in ("/access", "/permissions", "/docker", "/folder", "/steps", "/budget", "/model"):
         return {"ok": False, "busy": True}
     sess.enqueue_user_message(text)
     return {"ok": True, "injected": True}
@@ -578,6 +581,11 @@ class MinikHandler(BaseHTTPRequestHandler):
             memory = _user_memory_path(user)
             text = memory.read_text(encoding="utf-8") if memory.exists() else ""
             return self._send_json({"username": user, "memory": text})
+        if path == "/api/models":
+            from internal_tools.commands import command_names
+            from internal_tools.models import model_catalog
+
+            return self._send_json({"models": model_catalog(), "commands": command_names()})
         if path == "/api/sessions":
             return self._send_json(_list_sessions(user))
         match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})(?:/(stream|payload|transcript))?", path)
