@@ -1270,7 +1270,8 @@ class ToolRuntime:
         if not ok:
             return str(target)
         try:
-            return "\n".join(f"{n}/" if (target / n).is_dir() else n for n in sorted(os.listdir(target)))
+            entries = sorted(os.listdir(target))
+            return "\n".join(f"{n}/" if (target / n).is_dir() else n for n in entries) or "(empty directory)"
         except Exception as e:
             return f"ERROR listing {path}: {e}"
 

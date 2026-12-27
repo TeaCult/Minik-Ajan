@@ -2,6 +2,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -44,6 +45,86 @@ class RuntimeTests(unittest.TestCase):
         session = wrapper.AgentSession(self.root / "workspace", session_dir=self.root / "chat", **kwargs)
         self.addCleanup(session.close)
         return session
+
+    def test_default_turn_only_loads_core_services(self):
+        code = """
+import sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+import wrapper
+with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
+    session = wrapper.AgentSession(Path(root), execution_mode="folder")
+    llm.side_effect = [
+        ({"choices": [{"message": {"tool_calls": [{"id": "a", "function": {"name": "list", "arguments": "{}"}}]}}]}, 1),
+        ({"choices": [{"message": {"content": "done"}}]}, 1),
+    ]
+    result = session.send("inspect")
+    assert result["status"] == "completed" and result["metrics"]["failed_tool_calls"] == 0
+    assert llm.call_count == 2
+    assert llm.call_args.args[1] == wrapper.BASE_TOOL_SCHEMAS
+    assert not session.runtime.skills.pinned
+    assert not session.gpu_monitoring and session.swarm_mode == "off"
+    assert not session.fact_check_enabled and not session.meta_cog_enabled and not session.double_check
+    assert not set(sys.modules).intersection("internal_tools." + name for name in ("resources", "review", "commands", "swarm", "server"))
+"""
+        env = {**os.environ, "MINIK_SWARM_MODE": "off", "MINIK_GPU_MONITOR": "0",
+               "MINIK_META_COG": "0", "MINIK_FACT_CHECK": "0", "MINIK_VERIFY": "0"}
+        subprocess.run([sys.executable, "-c", code], env=env, check=True, capture_output=True)
+
+    def test_optional_settings_persist_and_toggle(self):
+        session = self.session(execution_mode="folder")
+        for command in ("gpu", "verify", "fact-check", "meta-cog", "swarm-research"):
+            self.assertEqual(session.send(f"/{command} on")["status"], "completed")
+        restored = self.session()
+        self.assertTrue(restored.gpu_monitoring and restored.double_check)
+        self.assertTrue(restored.fact_check_enabled and restored.meta_cog_enabled)
+        self.assertEqual(restored.swarm_mode, "on")
+        for command in ("gpu", "verify", "fact-check", "meta-cog", "swarm-research"):
+            restored.send(f"/{command} off")
+        self.assertFalse(restored.runtime.skills.pinned)
+        self.assertEqual(restored._resource_snapshot, {})
+
+    def test_grounding_and_critic_are_independent(self):
+        session = self.session(execution_mode="folder", fact_check_enabled=True, meta_cog_enabled=True)
+        fetch = tool("web_fetch_txt", url="https://unknown.test/feedback")
+        with patch("wrapper.call_llm", side_effect=[reply("", fetch), reply("", tool("list"))]), \
+             patch.object(session.runtime, "dispatch", wraps=session.runtime.dispatch) as dispatch, \
+             patch("internal_tools.review.run_meta_critic", return_value=(
+                 {"health": "abort", "issue": "bad evidence", "steer": "check sources"}, {}, 1
+             )) as critic:
+            result = session.send("Read https://known.test/news")
+        self.assertEqual(result["status"], "meta_cog_aborted")
+        self.assertIn("bad evidence", result["summary"])
+        self.assertIn("CRITIC_GROUNDING_BLOCK", session.messages[-4]["content"])
+        self.assertEqual([c.args[0] for c in dispatch.call_args_list], ["list"])
+        critic.assert_called_once()
+
+    def test_default_turn_rejects_unsolicited_worker(self):
+        session = self.session(execution_mode="folder", swarm_mode="off")
+        with patch("wrapper.call_llm", side_effect=[reply("", tool("invoke_subagent", task="test")), reply("ok")]), \
+             patch.object(session, "spawn_subagent") as worker:
+            session.send("inspect")
+        worker.assert_not_called()
+        self.assertIn("Unknown tool", session.messages[-2]["content"])
+
+    def test_explicit_teamwork_and_verification(self):
+        session = self.session(execution_mode="folder", swarm_mode="off", double_check=True)
+        with patch.object(session, "spawn_subagent", return_value="worker") as worker:
+            self.assertEqual(session.send("/teamwork inspect")["status"], "completed")
+        self.assertEqual(worker.call_count, 3)
+        with patch("wrapper.call_llm", side_effect=[reply("", tool("list")), reply("done")]), \
+             patch("internal_tools.review.audit_goal_achievement", return_value=(True, "verified", {})) as audit:
+            self.assertEqual(session.send("inspect")["status"], "completed")
+        audit.assert_called_once()
+
+    def test_extracted_commands_and_persistence(self):
+        session = self.session(execution_mode="folder")
+        for cmd in ("/steps 9", "/limit 32k", "/budget 2m", "/learn sample write clear notes", "/status"):
+            self.assertEqual(session.send(cmd)["status"], "completed")
+        self.assertIn("sample", session.runtime.skills.pinned)
+        restored = self.session()
+        self.assertEqual((restored.max_steps, restored.context_limit_tokens, restored.budget_override_s), (9, 32000, 120))
+        self.assertIn("sample", restored.runtime.skills.pinned)
 
     def test_registry_matches_advertised_tools(self):
         for schemas in (wrapper.BASE_TOOL_SCHEMAS, wrapper.ALL_TOOL_SCHEMAS):
@@ -141,7 +222,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(saved[-1], {"role": "assistant", "content": result["summary"]})
 
     def test_parallel_readers_preserve_order_and_plan_mode(self):
-        session = self.session(execution_mode="folder", agent_mode="plan", double_check=False)
+        session = self.session(execution_mode="folder", agent_mode="plan", double_check=False, swarm_mode="auto")
         barrier = threading.Barrier(2)
 
         def worker(**kwargs):
@@ -283,7 +364,9 @@ class RuntimeTests(unittest.TestCase):
             self.assertNotIn(key, tools.redact_secrets(key)[0])
 
     def test_lan_models_do_not_poll_local_gpu(self):
-        governor = wrapper._LocalResourceGovernor()
+        from internal_tools.resources import _LocalResourceGovernor
+
+        governor = _LocalResourceGovernor()
         url = "http://192.168.1.12:11434/v1"
         with patch.object(governor, "read_gpu_vram") as gpu, patch.object(
             governor, "read_ollama_ps", return_value=[{"name": "demo", "size_vram": 2**30}]
@@ -379,7 +462,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(saved[-1]["role"], "assistant")
 
     def test_subagent_deadline_is_capped(self):
-        session = self.session(execution_mode="folder", budget_override_s=5, double_check=False)
+        session = self.session(execution_mode="folder", budget_override_s=5, double_check=False, swarm_mode="auto")
         with patch("wrapper.call_llm", side_effect=[reply("", tool("invoke_subagent", task="inspect")),
                                                    reply("worker"), reply("complete")]) as llm:
             session.send("inspect")

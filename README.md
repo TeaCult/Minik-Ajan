@@ -1,18 +1,18 @@
 <p align="center">
-  <img src="docs/assets/hero-banner.svg" alt="Minik-Ajan v3.1 — Monolithic Autonomous Agent Engine" width="100%" />
+  <img src="docs/assets/hero-banner.svg" alt="Minik-Ajan v3.1 — Modular Autonomous Agent Engine" width="100%" />
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Release-v3.1.0-485e4e?style=flat-square&labelColor=14181b" alt="Release v3.1.0" />
   <img src="https://img.shields.io/badge/Python-3.11%E2%80%933.14-3a4540?style=flat-square&labelColor=14181b" alt="Python 3.11-3.14" />
-  <img src="https://img.shields.io/badge/Engine-4_Monolithic_Files-526058?style=flat-square&labelColor=14181b" alt="4 Monolithic Files" />
+  <img src="https://img.shields.io/badge/Engine-Single_Agent_Core-526058?style=flat-square&labelColor=14181b" alt="Single Agent Core" />
   <img src="https://img.shields.io/badge/Sandbox-Docker_%7C_Folder-3a4540?style=flat-square&labelColor=14181b" alt="Docker or Folder Sandbox" />
   <img src="https://img.shields.io/badge/Controls-6_Orthogonal_Switches-485e4e?style=flat-square&labelColor=14181b" alt="6 Orthogonal Switches" />
   <img src="https://img.shields.io/badge/License-MIT-2c3430?style=flat-square&labelColor=14181b" alt="MIT License" />
 </p>
 
 <p align="center">
-  <b>Transparent, engine-grade autonomous coding &amp; research harness in 4 Python files.</b><br/>
+  <b>A single-agent coding &amp; research harness with optional swarm and review tools.</b><br/>
   Built with <b>6th-Sense Meta-Cognition</b>, <b>Urgency-Criticality First</b> compression gates, a <b>&lt;90% Local GPU VRAM Governor</b>, and lock-free mid-flight steering.<br/>
   Runs isolated Docker or folder sandboxes across cloud APIs (DeepSeek, DeepInfra, OpenRouter) and local GPU Ollama swarms.
 </p>
@@ -21,7 +21,7 @@
   <a href="#why-minik-ajan">Why Minik-Ajan</a> •
   <a href="#engine-architecture">Architecture</a> •
   <a href="#6th-sense-meta-cognition--urgency-criticality-first">6th-Sense &amp; Urgency</a> •
-  <a href="#the-6-orthogonal-control-switches">Control Switches</a> •
+  <a href="#session-controls">Control Switches</a> •
   <a href="#gpu-vram-governor-live-steering--search">GPU &amp; Search</a> •
   <a href="#see-it-in-action">Showcase</a> •
   <a href="#benchmarks">Benchmarks</a> •
@@ -33,13 +33,13 @@
 
 ## Why Minik-Ajan?
 
-Most agent frameworks bury tool execution, context compaction, and multi-agent coordination behind deep plugin hierarchies that are hard to audit and fragile under local or budget-constrained models. **Minik-Ajan** keeps the entire autonomous runtime—control plane, dual-mode Docker/Folder sandbox, parallel swarm runner, interactive CLI, and stdlib Web Control Center—inside **4 readable Python files (5,860 LOC, stdlib + requests, PyYAML and Beautiful Soup)**.
+Minik-Ajan starts with one agent, one workspace and one tool loop. Read the turn sequence in [wrapper.py](wrapper.py), then follow the model client and tool handlers in [internal_tools](internal_tools) and [simple_robust_tools.py](simple_robust_tools.py). The Web UI and advanced features load on demand.
 
 - **Inspectable control plane:** Read every loop guard, meta-cognitive check, budget gate, and compaction rule top-to-bottom without hunting across abstraction layers.
 - **Engine-level reliability:** Hard Python failed-tool and cycle loop breakers, fetch URL provenance checks, socket-closing cancellation, and a local `<90%` VRAM governor protect both cloud runs and consumer GPUs.
 - **Zero-penalty cloud compatibility:** Every v3.1 safety and steering subsystem toggles independently via `/` commands or environment variables, and local GPU heuristics auto-noop on cloud endpoints (`DeepSeek`, `DeepInfra`, `OpenRouter`).
 
-> **Türkçe Özet:** **Minik-Ajan**, ağır framework soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, **6. his meta-biliş (`/meta-cog`)**, **aciliyet-kritiklik önceliği (`/urgency`)**, **`<90%` GPU VRAM denetleyicisi** ve Web kontrol merkezini yalnızca **4 sade Python dosyasında** sunar. Hem bulut API'leriyle (`DeepSeek-V4.1-Flash` vb.) hem de yerel GPU `Ollama` sürüleriyle doğrudan çalışır.
+> **Türkçe Özet:** **Minik-Ajan**, ağır framework soyutlamaları yerine tüm ajan döngüsünü, varsayılan Docker konteyner izolasyonunu, klasör modunu, **6. his meta-biliş (`/meta-cog`)**, **aciliyet-kritiklik önceliği (`/urgency`)**, **`<90%` GPU VRAM denetleyicisi** ve Web kontrol merkezini ayrı modüllerde sunar. Hem bulut API'leriyle (`DeepSeek-V4.1-Flash` vb.) hem de yerel GPU `Ollama` sürüleriyle doğrudan çalışır.
 
 ---
 
@@ -114,17 +114,19 @@ The final 15% of a timed turn is reserved for synthesis. Tools, model calls, ret
 
 ---
 
-## The 6 Orthogonal Control Switches
+## Session Controls
 
 Toggle any control live in the Web UI sidebar, via `/` commands, or at startup via environment variables:
 
 | Switch | Values | Default Env Var | Responsibility |
 | :--- | :--- | :--- | :--- |
-| `/meta-cog` | `on \| off` | `MINIK_META_COG=1` | 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + mid-flight `steer`). |
-| `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=1` | Checks proposed web_fetch_txt URLs against known sources when available, with RSS and prefix exceptions + pins `SKILLS/fact-check/SKILL.md`. |
+| /gpu | on or off | MINIK_GPU_MONITOR=0 | Monitor local GPU memory and adapt worker and context limits. |
+| /verify | on or off | MINIK_VERIFY=0 | Request an additional model audit after tool use. Python syntax checks still run on explicit completion. |
+| `/meta-cog` | `on \| off` | `MINIK_META_COG=0` | 6th-sense Jev process-health watchdog (`ok \| warn \| abort` + mid-flight `steer`). |
+| `/fact-check` | `on \| off \| <claim>` | `MINIK_FACT_CHECK=0` | Checks proposed web_fetch_txt URLs against known sources when available, with RSS and prefix exceptions + pins `SKILLS/fact-check/SKILL.md`. |
 | `/urgency` | `on \| off` | `MINIK_URGENCY=1` | Critical-info-first ordering, `2,560`-token cap, and `45% / 20% / 0%` compression gates when paired with `/budget`. |
 | `/budget` | `<sec> \| auto \| off` | `MINIK_DEFAULT_BUDGET=1` (`30s` / `120s`) | Independent wall-clock deadline (`MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S`) enforced down to HTTP socket cancellation. |
-| `/swarm-research` | `on \| auto \| off` | `MINIK_SWARM_MODE=auto` | Parallel `ThreadPoolExecutor` sub-agent fan-out (`auto` activates when 2+ sub-agents run; `on` pins `SKILLS/swarm-research/SKILL.md`). |
+| `/swarm-research` | `on \| auto \| off` | `MINIK_SWARM_MODE=off` | Parallel `ThreadPoolExecutor` sub-agent fan-out (`auto` activates when 2+ sub-agents run; `on` pins `SKILLS/swarm-research/SKILL.md`). |
 | `/turn-control` | `on \| off` | `MINIK_TURN_CONTROL=1` | Hard Python failed-tool & identical-cycle loop breaker (`_ToolLoopGuard`) + mandatory `🔵 <what> in order to <why>` narration. |
 
 ---
@@ -300,20 +302,29 @@ LLM_PROVIDER=deepinfra \
 DEEPINFRA_URL=http://127.0.0.1:11434/v1 \
 DEEPINFRA_API_KEY=ollama \
 MODEL_NAME=lfm3:latest \
+MINIK_SWARM_MODE=auto MINIK_GPU_MONITOR=1 \
 MINIK_PORT=8090 \
   python3 server.py
 ```
 
 ---
 
-## Monolithic Architecture (4 Files)
+## Architecture
 
-| File | LOC | Responsibility |
-| :--- | ---: | :--- |
-| [`simple_robust_tools.py`](simple_robust_tools.py) | 1,879 | Dual-mode `ToolRuntime` (`docker` / `folder`), Codex navigation (`file_outline`, `grep_search`, `read_range`, `find_files`, `git_diff`), SHA-256 read-before-edit locks, `SkillRegistry`, 3-way `~/.netrc` web search & XML RSS parser, outbound secret redaction |
-| [`wrapper.py`](wrapper.py) | 2,485 | `AgentSession`, socket-closing `_post_json_cancelable`, 6th-sense `/meta-cog` watchdog, `/urgency` + `/budget` gates, `/fact-check` URL guard, `_LocalResourceGovernor`, `_ToolLoopGuard`, parallel `ThreadPoolExecutor` swarm & `/teamwork`, unified `/` slash router |
-| [`server.py`](server.py) | 1,404 | Python 3.14-safe stdlib HTTP/SSE server, salted PBKDF2-HMAC-SHA256 local auth, per-user `MEMORY.md`, cancellable sessions, embedded Web Control Center |
-| [`orchestrator.py`](orchestrator.py) | 92 | Lean interactive TTY CLI front-end decoupled from `wrapper.py` and `server.py` |
+| File | Responsibility |
+| :--- | :--- |
+| [wrapper.py](wrapper.py) | Session state, turn loop, tool batch execution, cancellation and budget handling |
+| [simple_robust_tools.py](simple_robust_tools.py) | Tool registry, permissions, workspace execution, file operations, search and skills |
+| [llm.py](internal_tools/llm.py) | OpenAI-compatible model client, cancellation, retries and Ollama synthesis |
+| [turn.py](internal_tools/turn.py) | Tool call parsing, context compaction, loop detection, progress and syntax checks |
+| [commands.py](internal_tools/commands.py) | Slash commands, learning and packaging |
+| [swarm.py](internal_tools/swarm.py) | Optional workers, parallel dispatch and teamwork |
+| [review.py](internal_tools/review.py) | Optional URL grounding, progress critic and goal audit |
+| [resources.py](internal_tools/resources.py) | Optional GPU and Ollama telemetry |
+| [orchestrator.py](orchestrator.py) | Interactive terminal |
+| [server.py](server.py) and [web/index.html](web/index.html) | HTTP, authentication, approvals, events and browser UI |
+
+New sessions start without automatic workers, GPU monitoring, fact-checking, the progress critic or the extra goal audit. Existing sessions retain saved settings. Use /teamwork for a single coordinated task or /swarm-research auto to enable worker tools for the session. Use /gpu on to enable GPU-based limits when running local models.
 
 Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-research`, and `fact-check` (plus dynamic `/learn <name>` skill distillation).
 
@@ -340,6 +351,7 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | `/teamwork <goal>` | Run coordinated `Researcher (read-only) -> Builder -> Reviewer (read-only)` pipeline |
 | `/compact` / `/limit <tokens>` | Manual compaction or live auto-compact context ceiling (`2,000`–`250,000` tokens) |
 | `/steps <3..200>` / `/verify [on\|off]` | Adjust max steps per turn or final goal double-check |
+| /gpu [on\|off] | Toggle resource monitoring and GPU-based limits |
 | `/remember <note>` / `/memory` / `/forget <kw>` | Manage persistent per-user `MEMORY.md` across sessions |
 | `/learn <name> [notes]` / `/<skill>` | Distill session lessons into `SKILLS/<name>/SKILL.md` or pin any installed skill |
 | `/pack [zip_name]` | Write `REPORT.md` and zip clean workspace deliverables (excludes `.git` and secrets) |
@@ -376,11 +388,12 @@ Built-in playbooks under [`SKILLS/`](SKILLS/): `grounded-coding`, `swarm-researc
 | `LLM_PROVIDER`, `MODEL_NAME` | Auto | Select provider (`deepseek`, `deepinfra`, `openrouter`) and model slug |
 | `DEEPSEEK_URL`, `DEEPINFRA_URL`, `OPENROUTER_URL` | Provider defaults | Custom OpenAI-compatible base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`) |
 | `CRITIC_MODEL` | Active `MODEL_NAME` | Dedicated model for `/meta-cog` Jev JSON health checks |
-| `MINIK_META_COG`, `MINIK_FACT_CHECK`, `MINIK_URGENCY`, `MINIK_TURN_CONTROL` | `1` | Initial on/off defaults for control switches (`0` disables) |
+| MINIK_META_COG, MINIK_FACT_CHECK, MINIK_GPU_MONITOR, MINIK_VERIFY | 0 | Optional review and telemetry features |
+| MINIK_URGENCY, MINIK_TURN_CONTROL | 1 | Progressive compression and loop guard |
 | `MINIK_DEFAULT_BUDGET`, `MINIK_CLASSIC_BUDGET_S`, `MINIK_SWARM_BUDGET_S` | `1`, `30`, `120` | Default wall-clock budget enablement and classic/swarm seconds |
-| `MINIK_SWARM_MODE`, `MINIK_MAX_PARALLEL_WORKERS` | `auto`, `6` | Swarm trigger mode (`on \| auto \| off`) and hard worker cap (`1..12`) |
+| `MINIK_SWARM_MODE`, `MINIK_MAX_PARALLEL_WORKERS` | off, 6 | Swarm trigger mode (`on \| auto \| off`) and hard worker cap (`1..12`) |
 | `MINIK_SEARCH_GLOBAL_INTERVAL_S`, `MINIK_DDG_MIN_INTERVAL_S`, `MINIK_DDG_COOLDOWN_S` | `0.5`, `2.0`, `60.0` | Cross-worker search throttle and DuckDuckGo rate/circuit-breaker tuning |
-| `ALLOW_FOLDER_FALLBACK` | `0` | Set to `1` to explicitly allow host execution when Docker is unavailable or fails to start. |
+| `ALLOW_FOLDER_FALLBACK` | `0` | Set to 1 to allow isolated Folder fallback when Docker is unavailable or fails to start. |
 | `AGENT_EXEC_MODE`, `MINIK_DOCKER_IMAGE`, `MINIK_DOCKER_MEM`, `MINIK_DOCKER_CPUS` | `docker`, `python:3.12-slim`, `2g`, `2` | Sandbox mode and container resource limits |
 | `REDACT_SECRETS`, `STRICT_READ_BEFORE_EDIT`, `AGENT_LANG` | `1`, `1`, `auto` | Outbound secret scrubbing, SHA-256 edit locks, and response language (`auto \| en \| tr`) |
 | `MINIK_HOST`, `MINIK_PORT` | `127.0.0.1`, `8080` | IPv4 bind address and port for `server.py` |

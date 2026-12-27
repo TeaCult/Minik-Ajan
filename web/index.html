@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Minik-Ajan v3</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg-l:#f7f8fa; --bg-d:#0d1015; --panel-l:#ffffff; --panel-d:#141921;
+  --card-l:#eef1f6; --card-d:#1c232e; --bd-l:#d8dee6; --bd-d:#2a3342;
+  --tx-l:#141923; --tx-d:#e6edf3; --mut-l:#5c6773; --mut-d:#8b949e;
+  --acc-l:#2563eb; --acc-d:#58a6ff; --ok-l:#16a34a; --ok-d:#3fb950; --warn-l:#d97706; --warn-d:#d29922;
+  --bg:var(--bg-l); --panel:var(--panel-l); --card:var(--card-l); --bd:var(--bd-l);
+  --tx:var(--tx-l); --mut:var(--mut-l); --acc:var(--acc-l); --ok:var(--ok-l); --warn:var(--warn-l);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:var(--bg-d); --panel:var(--panel-d); --card:var(--card-d); --bd:var(--bd-d);
+    --tx:var(--tx-d); --mut:var(--mut-d); --acc:var(--acc-d); --ok:var(--ok-d); --warn:var(--warn-d); }
+}
+@supports (color: light-dark(white, black)) {
+  :root {
+    --bg:light-dark(var(--bg-l),var(--bg-d)); --panel:light-dark(var(--panel-l),var(--panel-d));
+    --card:light-dark(var(--card-l),var(--card-d)); --bd:light-dark(var(--bd-l),var(--bd-d));
+    --tx:light-dark(var(--tx-l),var(--tx-d)); --mut:light-dark(var(--mut-l),var(--mut-d));
+    --acc:light-dark(var(--acc-l),var(--acc-d)); --ok:light-dark(var(--ok-l),var(--ok-d)); --warn:light-dark(var(--warn-l),var(--warn-d));
+    scrollbar-color: var(--bd) transparent;
+  }
+}
+* { box-sizing:border-box; }
+body { margin:0; height:100dvh; display:grid; grid-template-columns:265px 1fr auto; background:var(--bg); color:var(--tx);
+  font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overflow:hidden; }
+.auth-overlay { position:fixed; inset:0; background:var(--bg); display:none; place-items:center; z-index:50; }
+.auth-overlay.show { display:grid; }
+.auth-card { width:min(360px,92vw); background:var(--panel); border:1px solid var(--bd); border-radius:14px; padding:22px; display:grid; gap:10px; }
+.auth-card h2 { margin:0 0 4px; font-size:18px; }
+.auth-card input, .sb-settings input, .sb-settings select { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:7px; background:var(--bg); color:var(--tx); font:inherit; font-size:12.5px; }
+.btn { padding:6px 10px; border:1px solid var(--bd); border-radius:7px; background:var(--card); color:var(--tx); cursor:pointer; font:inherit; font-size:12px; }
+.btn.primary { background:var(--acc); color:#fff; border-color:transparent; font-weight:600; }
+.btn.danger { background:#dc2626; color:#fff; border-color:transparent; font-weight:600; }
+.btn.active-pill { border-color:var(--acc); color:var(--acc); font-weight:600; }
+.btn:hover { filter:brightness(1.08); }
+aside.left { background:var(--panel); border-right:1px solid var(--bd); display:flex; flex-direction:column; min-height:0; }
+.brand { padding:10px 12px; border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.user-tag { font-size:12px; color:var(--mut); display:flex; align-items:center; gap:6px; }
+.chat-list { flex:1; overflow-y:auto; padding:8px; display:flex; flex-direction:column; gap:4px; min-height:90px; }
+.chat-item { padding:7px 9px; border-radius:8px; cursor:pointer; border:1px solid transparent; display:flex; flex-direction:column; gap:3px; }
+.chat-item:hover { background:var(--card); }
+.chat-item.active { background:var(--card); border-color:var(--acc); }
+.chat-row { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+.chat-title { font-weight:600; font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.del-btn { background:none; border:none; color:var(--mut); cursor:pointer; font-size:14px; padding:0 4px; }
+.del-btn:hover { color:#ef4444; }
+.pills { display:flex; gap:4px; flex-wrap:wrap; font-size:10.5px; color:var(--mut); align-items:center; }
+.pill { padding:1px 6px; border-radius:999px; background:var(--bg); border:1px solid var(--bd); font-size:10px; text-transform:uppercase; }
+.pill.docker { border-color:var(--acc); color:var(--acc); }
+.pill.plan { border-color:var(--warn); color:var(--warn); }
+.dot { width:7px; height:7px; border-radius:50%; background:var(--ok); display:inline-block; margin-right:4px; }
+.sb-settings { border-top:1px solid var(--bd); padding:8px 10px 10px; background:var(--panel); overflow-y:auto; max-height:52dvh; }
+.sb-settings summary { cursor:pointer; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.05em; color:var(--mut); margin-bottom:6px; }
+.set-grid { display:grid; gap:7px; font-size:12px; }
+.set-row { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+.set-label { font-size:10.5px; color:var(--mut); margin-bottom:2px; display:block; }
+.ctx-bar { height:5px; border-radius:999px; background:var(--bg); border:1px solid var(--bd); overflow:hidden; margin-top:4px; }
+.ctx-fill { height:100%; background:var(--acc); width:0%; transition:width .25s; }
+main { display:flex; flex-direction:column; min-width:0; min-height:0; }
+header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12.5px; }
+.feed { flex:1; overflow-y:auto; padding:18px 24px; display:flex; flex-direction:column; gap:10px; max-width:1200px; width:100%; margin:0 auto; }
+.msg { padding:11px 15px; border-radius:12px; max-width:90%; white-space:pre-wrap; word-break:break-word; }
+.msg.user { align-self:flex-end; background:var(--acc); color:#fff; }
+.msg.user.steering { border:1px dashed rgba(255,255,255,.7); }
+.msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--bd); }
+.msg.slash, .msg.system { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--acc); font-size:12.5px; }
+.msg.team { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--ok); font-size:12.5px; }
+.msg.critic { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #a855f7; font-size:12px; }
+.msg.critic.warn { border-left-color:var(--warn); }
+.msg.critic.abort { border-left-color:#ef4444; }
+.msg.progress { align-self:flex-start; max-width:92%; background:transparent; border-left:3px solid var(--acc); padding:4px 10px; font-size:13px; color:var(--tx); font-weight:600; }
+.turn-tools { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:10px; padding:7px 11px; font-size:12px; }
+.turn-tools > summary { cursor:pointer; color:var(--mut); font-weight:600; user-select:none; }
+.turn-tools-body { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+.working-bar { display:none; align-items:center; gap:8px; max-width:1200px; width:calc(100% - 48px); margin:0 auto 6px; padding:6px 12px; border-radius:8px; background:var(--card); font-size:12px; color:var(--mut); }
+.working-bar.show { display:flex; }
+.msg.error { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #ef4444; font-size:12.5px; }
+details.tool { align-self:stretch; max-width:100%; background:var(--panel); border:1px solid var(--bd); border-radius:8px; padding:6px 10px; font-size:12px; }
+details.tool summary { cursor:pointer; color:var(--mut); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+details.tool pre { margin:8px 0 0; padding:8px; background:var(--bg); border-radius:6px; overflow-x:auto; font-size:11.5px; white-space:pre-wrap; max-height:460px; overflow-y:auto; }
+.trim-warn { display:inline-block; margin-top:5px; padding:2px 7px; border-radius:6px; border:1px solid var(--warn); color:var(--warn); font-size:11px; font-family:ui-monospace,monospace; }
+.perm-bar { margin:0 auto 8px; max-width:1200px; width:calc(100% - 48px); padding:10px 12px; border:1px solid var(--warn); background:var(--card); border-radius:10px; display:none; gap:8px; align-items:center; flex-wrap:wrap; }
+.perm-bar.show { display:flex; }
+.composer { border-top:1px solid var(--bd); background:var(--panel); padding:10px 20px 14px; }
+.composer-inner { max-width:1200px; margin:0 auto; display:flex; flex-direction:column; gap:7px; }
+.slash-bar { display:flex; gap:5px; flex-wrap:wrap; }
+.chip { padding:2px 8px; border-radius:999px; border:1px solid var(--bd); background:var(--bg); color:var(--tx); font-size:11px; cursor:pointer; font-family:ui-monospace,monospace; }
+.chip:hover { border-color:var(--acc); color:var(--acc); }
+.input-row { display:flex; gap:8px; align-items:flex-end; }
+textarea#prompt { flex:1; resize:vertical; field-sizing:content; min-height:54px; max-height:280px; overflow-y:auto; padding:11px 13px; border:1px solid var(--bd); border-radius:10px; background:var(--bg); color:var(--tx); font:inherit; line-height:1.45; }
+aside.right { width:320px; background:var(--panel); border-left:1px solid var(--bd); padding:12px; overflow-y:auto; display:none; flex-direction:column; gap:12px; font-size:12px; }
+aside.right.open { display:flex; }
+aside.right h4 { margin:0 0 6px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--mut); display:flex; justify-content:space-between; align-items:center; }
+aside.right pre { margin:0; padding:8px; background:var(--bg); border:1px solid var(--bd); border-radius:6px; overflow-x:auto; font-size:11px; max-height:260px; white-space:pre-wrap; }
+aside.right textarea { width:100%; min-height:110px; padding:7px; border:1px solid var(--bd); border-radius:6px; background:var(--bg); color:var(--tx); font:11.5px/1.4 ui-monospace,monospace; resize:vertical; }
+</style>
+</head>
+<body>
+
+<div class="auth-overlay show" id="authOverlay">
+  <div class="auth-card">
+    <h2>Minik-Ajan v3</h2>
+    <div id="authHint" style="font-size:12px;color:var(--mut)">Sign in to your local profile.</div>
+    <input id="authUser" placeholder="Username (2-32 chars: letters, numbers, _ -)" autocomplete="username">
+    <input id="authPass" type="password" placeholder="Password (min 4 chars)" autocomplete="current-password">
+    <div id="authErr" style="color:#ef4444;font-size:12px;min-height:16px"></div>
+    <div style="display:flex;gap:8px">
+      <button class="btn primary" id="btnLogin" style="flex:1">Sign In</button>
+      <button class="btn" id="btnRegister" style="flex:1" hidden>Register</button>
+    </div>
+  </div>
+</div>
+
+<aside class="left">
+  <div class="brand">
+    <div>
+      <strong style="font-size:13.5px">Minik-Ajan v3</strong>
+      <div class="user-tag"><span id="userBadge">@...</span><button class="del-btn" id="btnLogout" title="Logout" style="font-size:11px">logout</button></div>
+    </div>
+    <button class="btn primary" id="btnNew">+ New</button>
+  </div>
+
+  <div class="chat-list" id="chatList"></div>
+
+  <details class="sb-settings" open>
+    <summary>Session Settings & Controls</summary>
+    <div class="set-grid">
+      <div>
+        <span class="set-label">Execution Mode (Default: Docker)</span>
+        <div class="set-row">
+          <button class="btn" id="btnModeDocker">Docker</button>
+          <button class="btn" id="btnModeFolder">Folder</button>
+        </div>
+      </div>
+      <div>
+        <span class="set-label">Agent Mode</span>
+        <div class="set-row">
+          <button class="btn" id="btnAgentEdit">/edit</button>
+          <button class="btn" id="btnAgentPlan">/plan</button>
+        </div>
+      </div>
+      <div>
+        <span class="set-label">Permissions (Inherited by /teamwork)</span>
+        <select id="permSel">
+          <option value="auto">Auto (workspace/container)</option>
+          <option value="ask">Ask (prompt shell/sudo)</option>
+          <option value="strict">Strict (prompt every edit+cmd)</option>
+        </select>
+        <span class="set-label">Filesystem access</span>
+        <select id="accessSel">
+          <option value="workspace">Workspace only</option>
+          <option value="ask">Ask for outside paths</option>
+          <option value="host">Full host access (Folder commands)</option>
+        </select>
+        <div id="accessNote"></div>
+      </div>
+      <div>
+        <span class="set-label">Auto-Compact Context Limit (tokens)</span>
+        <div style="display:flex;gap:5px">
+          <input id="ctxLimitInput" type="number" min="2000" max="250000" step="1000" value="25000">
+          <button class="btn" id="btnSetLimit">Set</button>
+        </div>
+        <div class="ctx-bar"><div class="ctx-fill" id="ctxFill"></div></div>
+        <div id="ctxInfo" style="font-size:10.5px;color:var(--mut);margin-top:2px">0 / 25,000 tok</div>
+      </div>
+      <div>
+        <span class="set-label">Max Steps per Turn (stops & reports)</span>
+        <div style="display:flex;gap:5px">
+          <input id="maxStepsInput" type="number" min="3" max="200" step="5" value="25">
+          <button class="btn" id="btnSetSteps">Set</button>
+        </div>
+      </div>
+      <div>
+        <span class="set-label">Wall-Clock Budget (auto: 30s / 120s swarm, or off)</span>
+        <div style="display:flex;gap:5px">
+          <input id="budgetInput" placeholder="auto" style="flex:1">
+          <button class="btn" id="btnSetBudget">Set</button>
+        </div>
+      </div>
+      <div>
+        <span class="set-label">Swarm Research Mode</span>
+        <select id="swarmSel">
+          <option value="auto">auto (parallel when 2+ workers)</option>
+          <option value="on">on (pin playbook + 120s budget)</option>
+          <option value="off">off (single-agent only)</option>
+        </select>
+      </div>
+      <div>
+        <label class="set-label" for="wsInput">New Chat Workspace</label>
+        <select id="wsInput"><option value="">Fresh workspace</option></select>
+        <div id="workspaceError" role="alert"></div>
+      </div>
+      <div class="set-row">
+        <button class="btn" id="btnMetaCogToggle">Meta-Cog: OFF</button>
+        <button class="btn" id="btnFactCheckToggle">Fact-Check: OFF</button>
+      </div>
+      <div class="set-row">
+        <button class="btn" id="btnUrgencyToggle">Urgency: ON</button>
+        <button class="btn" id="btnTurnCtrlToggle">Turn-Ctrl: ON</button>
+      </div>
+      <div class="set-row">
+        <button class="btn" id="btnVerifyToggle">Verify: OFF</button>
+        <button class="btn" id="btnGpuToggle">GPU: OFF</button>
+        <button class="btn" id="btnFullOutToggle">Output: Trimmed</button>
+      </div>
+      <div class="set-row">
+        <button class="btn" id="btnPackNow">Pack ZIP</button>
+        <button class="btn" id="btnCompactNow">/compact</button>
+      </div>
+      <button class="btn" id="btnToggleDrawer">Inspector & Memory</button>
+      <a class="btn primary" id="btnDlPayload" href="#" style="display:none;text-align:center;text-decoration:none">Download PAYLOAD.zip</a>
+    </div>
+  </details>
+</aside>
+
+<main>
+  <header class="slim">
+    <strong id="activeTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select or create a chat</strong>
+    <div id="slimStats" style="color:var(--mut);font-size:11.5px;white-space:nowrap"></div>
+  </header>
+
+  <div class="feed" id="feed"></div>
+
+  <div class="working-bar" id="workBar"><span class="dot"></span><span id="workText" style="flex:1">Minik-Ajan is working...</span><button class="btn danger" id="btnStopBar" style="padding:3px 10px;font-size:11.5px">Stop</button></div>
+  <div class="perm-bar" id="permBar">
+    <strong style="color:var(--warn)">Permission needed:</strong>
+    <span id="permDetails" style="flex:1;font-family:monospace;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto"></span>
+    <input id="sudoPw" type="password" placeholder="sudo password" style="display:none;padding:4px 8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--tx)">
+    <button class="btn primary" id="btnAllow">Approve</button>
+    <button class="btn" id="btnDeny">Deny</button>
+  </div>
+
+  <div class="composer">
+    <div class="composer-inner">
+      <div class="slash-bar" id="slashBar"></div>
+      <div class="input-row">
+        <textarea id="prompt" rows="1" placeholder="Message Minik-Ajan or type /stop, /plan, /edit, /compact, /new, /learn, /remember, /permissions, /teamwork, /<skill>..."></textarea>
+        <button class="btn danger" id="btnStop" style="display:none;height:46px;padding:0 16px">Stop</button>
+        <button class="btn primary" id="btnSend" style="height:46px;padding:0 18px">Send</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<aside class="right" id="drawer">
+  <div>
+    <h4>User Memory (MEMORY.md) <button class="btn" id="btnSaveMem" style="padding:2px 7px;font-size:10.5px">Save</button></h4>
+    <textarea id="memBox" placeholder="Long-term facts & preferences saved across all your chats (or use /remember <note>)..."></textarea>
+  </div>
+  <div><h4>Pinned Skills</h4><div id="skillList" class="pills"></div></div>
+  <div><h4>Workspace & Modified Files</h4><pre id="modFiles">(none)</pre></div>
+  <div><h4>Git Diff</h4><pre id="gitDiff">(none)</pre></div>
+</aside>
+
+<script>
+let activeId = null, es = null, currentState = null, currentUser = null, curTurnTools = null;
+let showFullOutput = localStorage.getItem('minik_full_output') === '1';
+let feedEvents = [];
+const $ = id => document.getElementById(id);
+
+function mk(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (r.status === 401) { showAuth(); throw new Error('unauthorized'); }
+  return r;
+}
+
+async function showAuth() {
+  if (es) { es.close(); es = null; }
+  currentUser = null; activeId = null;
+  updatePerm(null);
+  $('authOverlay').classList.add('show');
+  $('btnRegister').hidden = true;
+  $('authHint').textContent = 'Sign in to your local profile.';
+  const response = await fetch('/api/auth/status');
+  if (response.ok && (await response.json()).registration_open) {
+    $('btnRegister').hidden = false;
+    $('authHint').textContent = 'Register the first local owner.';
+  }
+}
+
+async function doAuth(mode) {
+  $('authErr').textContent = '';
+  const r = await fetch(`/api/auth/${mode}`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username: $('authUser').value.trim(), password: $('authPass').value})
+  });
+  const d = await r.json();
+  if (!r.ok) { $('authErr').textContent = d.error || 'Auth failed'; return; }
+  $('authPass').value = '';
+  $('authOverlay').classList.remove('show');
+  await bootUser(d);
+}
+
+async function bootUser(profile) {
+  currentUser = profile.username;
+  $('userBadge').textContent = '@' + currentUser;
+  const selector = $('wsInput');
+  selector.replaceChildren(new Option('Fresh workspace', ''));
+  for (const project of profile.projects) selector.add(new Option(project, project));
+  await loadMemory();
+  await refreshList();
+}
+
+async function loadMemory() {
+  const r = await api('/api/memory');
+  const d = await r.json();
+  $('memBox').value = d.memory || '';
+}
+
+function syncFullOutBtn() {
+  const b = $('btnFullOutToggle');
+  if (!b) return;
+  b.textContent = showFullOutput ? 'Output: Full' : 'Output: Trimmed';
+  b.classList.toggle('active-pill', showFullOutput);
+}
+
+function rerenderFeed() {
+  curTurnTools = null;
+  $('feed').replaceChildren();
+  feedEvents.forEach(e => renderEvent(e, false));
+}
+
+function renderEvent(ev, record = true) {
+  if (record) feedEvents.push(ev);
+  const feed = $('feed');
+  const isSteering = Boolean(ev.meta && ev.meta.steering);
+  if ((ev.type === 'user' && !isSteering) || ev.type === 'assistant' || ev.type === 'slash') {
+    curTurnTools = null;
+  }
+  if (ev.type === 'tool') {
+    if (!curTurnTools) {
+      const grp = mk('details', 'turn-tools');
+      const sum = mk('summary', '', 'Tools used in this turn (0 calls)');
+      const body = mk('div', 'turn-tools-body');
+      grp.append(sum, body);
+      grp._sum = sum; grp._body = body; grp._count = 0; grp._err = 0; grp._ms = 0;
+      curTurnTools = grp;
+      feed.append(grp);
+    }
+    const d = mk('details', 'tool');
+    const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
+    const totalChars = Number(ev.meta?.total_chars || (ev.meta?.preview || '').length);
+    const sumLabel = (showFullOutput && ev.meta?.full_args)
+      ? `[${ev.ts}] ${ev.meta.tool || 'tool'}(${ev.meta.full_args}) -> ${totalChars}c in ${Math.round(Number(ev.meta.elapsed_ms) || 0)}ms${ev.meta.error ? ' [ERR]' : ''}`
+      : `[${ev.ts}] ${ev.text}` + ((!showFullOutput && isTrimmed) ? ' <ui-show-trimmed>' : '');
+    d.append(mk('summary', '', sumLabel));
+    const shownOut = showFullOutput ? (ev.meta?.full_output || ev.meta?.preview || '') : (ev.meta?.preview || '');
+    if (shownOut) d.append(mk('pre', '', shownOut));
+    if (!showFullOutput && isTrimmed) {
+      d.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing ${Math.min(600, totalChars)} of ${totalChars.toLocaleString()} chars — switch to "Output: Full" to see everything>`));
+    }
+    curTurnTools._body.append(d);
+    curTurnTools._count += 1;
+    if (ev.meta && ev.meta.error) curTurnTools._err += 1;
+    curTurnTools._ms += Number(ev.meta?.elapsed_ms) || 0;
+    const errTxt = curTurnTools._err ? ` · ${curTurnTools._err} err` : '';
+    curTurnTools._sum.textContent = `Tools used in this turn (${curTurnTools._count} call${curTurnTools._count === 1 ? '' : 's'}${errTxt} · ${(curTurnTools._ms / 1000).toFixed(2)}s)`;
+    feed.append(curTurnTools);
+  } else if (ev.type === 'team') {
+    const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
+    const bodyTxt = (showFullOutput && ev.meta?.full_text) ? ev.meta.full_text : (ev.text || '');
+    const box = mk('div', 'msg team', bodyTxt);
+    if (!showFullOutput && isTrimmed) {
+      box.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing 320 of ${(ev.meta?.total_chars || bodyTxt.length).toLocaleString()} chars — switch to "Output: Full" to inspect full brief>`));
+    }
+    feed.append(box);
+  } else if (ev.type === 'usage') {
+    feed.append(mk('div', 'msg system', `Telemetry: ${ev.text}`));
+  } else if (ev.type === 'progress') {
+    feed.append(mk('div', 'msg progress', `🔵 ${ev.text || ''}`));
+    if (curTurnTools) feed.append(curTurnTools);
+  } else if (ev.type === 'critic') {
+    const h = (ev.meta && ev.meta.health) || 'ok';
+    feed.append(mk('div', `msg critic ${h}`, `🟣 Meta-Cog: ${ev.text || ''}`));
+    if (curTurnTools) feed.append(curTurnTools);
+  } else if (ev.type === 'user' && isSteering) {
+    feed.append(mk('div', 'msg user steering', `[live] ${ev.text || ''}`));
+  } else {
+    feed.append(mk('div', `msg ${ev.type || 'system'}`, ev.text || ''));
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function renderSlashBar(skills) {
+  const bar = $('slashBar'); bar.replaceChildren();
+  const cmds = ['/stop', '/gpu ', '/meta-cog ', '/fact-check ', '/urgency ', '/budget ', '/swarm-research ', '/turn-control ', '/plan', '/edit', '/compact', '/new', '/learn ', '/remember ', '/memory', '/permissions ', '/access ', '/teamwork ', '/limit '];
+  (skills || []).filter(s => s !== 'fact-check' && s !== 'swarm-research').forEach(s => cmds.push('/' + s));
+  cmds.forEach(c => {
+    const b = mk('button', 'chip', c.trim());
+    b.onclick = () => {
+      if (c.endsWith(' ')) { $('prompt').value = c; $('prompt').focus(); }
+      else sendText(c);
+    };
+    bar.append(b);
+  });
+}
+
+const switches = [
+  ['btnGpuToggle', 'gpu_monitoring', 'GPU', 'gpu'],
+  ['btnVerifyToggle', 'double_check', 'Verify', 'verify'],
+  ['btnMetaCogToggle', 'meta_cog_enabled', 'Meta-Cog', 'meta-cog'],
+  ['btnFactCheckToggle', 'fact_check_enabled', 'Fact-Check', 'fact-check'],
+  ['btnUrgencyToggle', 'urgency_enabled', 'Urgency', 'urgency'],
+  ['btnTurnCtrlToggle', 'turn_control_enabled', 'Turn-Ctrl', 'turn-control']
+];
+
+function renderState(st) {
+  currentState = st;
+  $('activeTitle').textContent = st.title || st.id;
+  const est = st.context_est_tokens || 0;
+  const lim = st.context_limit_tokens || 25000;
+  const pct = Math.min(100, Math.round((est / Math.max(lim, 1)) * 100));
+  const res = st.resource || {};
+  const vramBadge = (res.local && res.vram_pct != null) ? ` · VRAM ${res.vram_pct}%` : '';
+  const tpsBadge = res.avg_tps ? ` · ${res.avg_tps} t/s` : '';
+  const bBadge = st.budget_enabled === false ? ' · budget OFF' : (st.budget_override_s ? ` · ${st.budget_override_s}s` : ` · ${st.classic_budget_s || 30}s/${st.swarm_budget_s || 120}s`);
+  $('slimStats').textContent = `${st.execution_mode.toUpperCase()} · ${st.agent_mode.toUpperCase()} · ${st.model}${vramBadge}${tpsBadge}${bBadge} · ${(st.usage_totals?.total_tokens || 0).toLocaleString()} tok · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(5)}`;
+  $('btnModeDocker').classList.toggle('active-pill', st.execution_mode === 'docker');
+  $('btnModeFolder').classList.toggle('active-pill', st.execution_mode === 'folder');
+  $('btnAgentEdit').classList.toggle('active-pill', st.agent_mode === 'edit');
+  $('btnAgentPlan').classList.toggle('active-pill', st.agent_mode === 'plan');
+  $('permSel').value = st.permission_policy || 'auto';
+  $('accessSel').value = st.access_scope || 'workspace';
+  $('accessNote').textContent = st.execution_mode === 'docker' ? 'Commands stay in Docker.' :
+    st.access_scope === 'host' ? 'Commands can access all files available to your account.' : 'Commands stay in the workspace.';
+  if (document.activeElement !== $('ctxLimitInput')) $('ctxLimitInput').value = lim;
+  if (document.activeElement !== $('maxStepsInput')) $('maxStepsInput').value = st.max_steps || 25;
+  if (document.activeElement !== $('budgetInput')) $('budgetInput').value = st.budget_enabled === false ? 'off' : (st.budget_override_s || 'auto');
+  if (st.swarm_mode) $('swarmSel').value = st.swarm_mode;
+  for (const [id, key, label] of switches) {
+    const enabled = Boolean(st[key]);
+    $(id).textContent = label + (enabled ? ': ON' : ': OFF');
+    $(id).classList.toggle('active-pill', enabled);
+  }
+  const dl = $('btnDlPayload'); dl.style.display = st.has_payload ? 'block' : 'none'; dl.href = `/api/sessions/${st.id}/payload`;
+  $('ctxFill').style.width = pct + '%';
+  $('ctxInfo').textContent = `${est.toLocaleString()} / ${lim.toLocaleString()} tok (${pct}% before auto-compact)`;
+  renderSlashBar(st.available_skills);
+  const sl = $('skillList'); sl.replaceChildren();
+  (st.pinned_skills || []).forEach(s => sl.append(mk('span', 'pill docker', s)));
+  if (!(st.pinned_skills || []).length) sl.textContent = '(none pinned)';
+  $('modFiles').textContent = `${st.workspace_dir || ''}\n` + ((st.modified_files || []).join('\n') || '(no modified files)');
+  const wb = $('workBar');
+  const sb = $('btnStop');
+  const sbar = $('btnStopBar');
+  if (st.status === 'running') {
+    wb.classList.add('show');
+    sb.style.display = 'inline-block';
+    $('workText').textContent = `Minik-Ajan is working (${st.usage_totals?.tool_calls || 0} tool calls · ${st.usage_totals?.llm_calls || 0} LLM turns · $${(st.usage_totals?.estimated_cost_usd || 0).toFixed(4)})...`;
+  } else {
+    wb.classList.remove('show');
+    sb.style.display = 'none';
+    sb.disabled = false; sb.textContent = 'Stop';
+    sbar.disabled = false; sbar.textContent = 'Stop';
+  }
+}
+
+async function refreshList() {
+  const res = await api('/api/sessions');
+  const list = await res.json();
+  const box = $('chatList'); box.replaceChildren();
+  list.forEach(st => {
+    const item = mk('div', `chat-item ${st.id === activeId ? 'active' : ''}`);
+    const row = mk('div', 'chat-row');
+    const title = mk('span', 'chat-title');
+    if (st.status === 'running') title.append(mk('span', 'dot'));
+    title.append(document.createTextNode(st.title || st.id));
+    const del = mk('button', 'del-btn', '×');
+    del.title = 'Delete chat';
+    del.onclick = async e => { e.stopPropagation(); await api(`/api/sessions/${st.id}`, {method:'DELETE'}); if (activeId === st.id) { es?.close(); activeId = null; updatePerm(null); $('feed').replaceChildren(); } await refreshList(); };
+    row.append(title, del);
+    const pills = mk('div', 'pills');
+    pills.append(mk('span', `pill ${st.execution_mode === 'docker' ? 'docker' : ''}`, st.execution_mode));
+    pills.append(mk('span', `pill ${st.agent_mode === 'plan' ? 'plan' : ''}`, st.agent_mode));
+    pills.append(mk('span', '', `$${(st.usage_totals?.estimated_cost_usd || 0).toFixed(4)}`));
+    item.append(row, pills);
+    if (st.status === 'unavailable') {
+      item.title = 'Approve this project on the server to reopen it.';
+    } else {
+      item.onclick = () => selectChat(st.id);
+    }
+    box.append(item);
+  });
+  const first = list.find(st => st.status !== 'unavailable');
+  if (!activeId && first) selectChat(first.id);
+}
+
+async function selectChat(id) {
+  activeId = id;
+  updatePerm(null);
+  if (es) { es.close(); es = null; }
+  const res = await api(`/api/sessions/${id}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  if (activeId !== id || es) return;
+  renderState(data.state);
+  $('gitDiff').textContent = data.git_diff || '(none)';
+  curTurnTools = null;
+  feedEvents = [];
+  $('feed').replaceChildren();
+  data.events.forEach(e => renderEvent(e));
+  updatePerm(data.pending_permission);
+  es = new EventSource(`/api/sessions/${id}/stream?offset=${data.total_events}`);
+  es.onmessage = e => {
+    if (activeId === id) renderEvent(JSON.parse(e.data));
+  };
+  await refreshList();
+}
+
+let pendingId = null;
+let metaInFlight = false;
+async function syncMeta() {
+  if (!activeId || !currentUser || metaInFlight) return;
+  const id = activeId;
+  metaInFlight = true;
+  try {
+    const diff = $('drawer').classList.contains('open') ? 1 : 0;
+    const r = await api(`/api/sessions/${id}?meta_only=1&diff=${diff}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    if (activeId !== id) return;
+    renderState(d.state);
+    if (d.git_diff !== undefined) $('gitDiff').textContent = d.git_diff;
+    updatePerm(d.pending_permission);
+  } finally {
+    metaInFlight = false;
+  }
+}
+
+function updatePerm(p) {
+  if (pendingId !== p?.id) $('sudoPw').value = '';
+  pendingId = p?.id;
+  $('permBar').classList.toggle('show', Boolean(p));
+  if (p) {
+    $('permDetails').textContent = `[${p.category}] ${p.detail}`;
+    $('sudoPw').style.display = p.requires_sudo ? 'inline-block' : 'none';
+  }
+}
+
+async function stopRun() {
+  if (!activeId) return;
+  $('btnStop').disabled = true; $('btnStop').textContent = 'Stopping...';
+  $('btnStopBar').disabled = true; $('btnStopBar').textContent = 'Stopping...';
+  try {
+    await api(`/api/sessions/${activeId}/stop`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  } finally {
+    setTimeout(syncMeta, 250);
+    setTimeout(refreshList, 500);
+  }
+}
+
+async function sendText(txt) {
+  const fromBox = (txt === undefined);
+  const text = (fromBox ? $('prompt').value : txt).trim();
+  if (!text) return;
+  if (!activeId) await createChat();
+  if (fromBox) { $('prompt').value = ''; autoGrowPrompt(); }
+  if (['/stop', '/cancel', '/abort'].includes(text.toLowerCase())) {
+    await stopRun();
+    return;
+  }
+  const response = await api(`/api/sessions/${activeId}/send`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})
+  });
+  if (response.status === 409) $('accessNote').textContent = 'Stop the active turn before changing permissions.';
+  if (text.startsWith('/remember') || text.startsWith('/forget')) setTimeout(loadMemory, 500);
+  setTimeout(syncMeta, 400);
+}
+
+async function createChat() {
+  const r = await api('/api/sessions', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      workspace: $('wsInput').value,
+      execution_mode: currentState?.execution_mode || 'docker',
+      permission_policy: $('permSel').value || 'auto',
+      access_scope: 'workspace',
+      context_limit_tokens: Number($('ctxLimitInput').value) || 25000,
+      max_steps: Number($('maxStepsInput').value) || 25
+    })
+  });
+  const st = await r.json();
+  $('workspaceError').textContent = r.ok ? '' : st.error;
+  if (r.ok) await selectChat(st.id);
+}
+
+$('btnLogin').onclick = () => doAuth('login');
+$('btnRegister').onclick = () => doAuth('register');
+$('authPass').addEventListener('keydown', e => { if (e.key === 'Enter') doAuth('login'); });
+$('btnLogout').onclick = async () => { await fetch('/api/auth/logout', {method:'POST'}); showAuth(); };
+$('btnNew').onclick = createChat;
+$('btnSend').onclick = () => sendText();
+$('btnStop').onclick = stopRun;
+$('btnStopBar').onclick = stopRun;
+function autoGrowPrompt() { const el = $('prompt'); el.style.height = 'auto'; el.style.height = Math.min(Math.max(el.scrollHeight, 54), 280) + 'px'; }
+$('prompt').addEventListener('input', autoGrowPrompt);
+$('prompt').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendText(); } });
+for (const [id, command] of Object.entries({
+  btnModeDocker: '/docker', btnModeFolder: '/folder', btnAgentEdit: '/edit',
+  btnAgentPlan: '/plan', btnPackNow: '/pack', btnCompactNow: '/compact'
+})) $(id).onclick = () => activeId && sendText(command);
+for (const [id, command] of Object.entries({
+  accessSel: '/access', permSel: '/permissions', swarmSel: '/swarm-research'
+})) $(id).onchange = () => activeId && sendText(command + ' ' + $(id).value);
+for (const [id, key, label, command] of switches) {
+  $(id).onclick = () => currentState && sendText('/' + command + (currentState[key] ? ' off' : ' on'));
+}
+$('btnSetLimit').onclick = () => activeId && sendText('/limit ' + $('ctxLimitInput').value);
+$('btnSetSteps').onclick = () => activeId && sendText('/steps ' + $('maxStepsInput').value);
+$('btnFullOutToggle').onclick = () => { showFullOutput = !showFullOutput; localStorage.setItem('minik_full_output', showFullOutput ? '1' : '0'); syncFullOutBtn(); rerenderFeed(); };
+syncFullOutBtn();
+$('btnSetBudget').onclick = () => activeId && sendText('/budget ' + ($('budgetInput').value.trim() || 'auto'));
+$('btnToggleDrawer').onclick = () => { $('drawer').classList.toggle('open'); syncMeta(); loadMemory(); };
+$('btnSaveMem').onclick = async () => {
+  await api('/api/memory', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({memory:$('memBox').value})});
+  $('btnSaveMem').textContent = 'Saved!'; setTimeout(() => $('btnSaveMem').textContent = 'Save', 1200);
+};
+async function answerPermission(allow) {
+  if (!pendingId) return;
+  const id = pendingId;
+  const body = {id, allow, sudo_password: allow ? $('sudoPw').value : ''};
+  $('sudoPw').value = '';
+  await api(`/api/sessions/${activeId}/permission`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  });
+  if (pendingId === id) updatePerm(null);
+  await syncMeta();
+}
+$('btnAllow').onclick = () => answerPermission(true);
+$('btnDeny').onclick = () => answerPermission(false);
+
+setInterval(() => { if (activeId && currentUser) syncMeta(); }, 2500);
+(async () => {
+  const r = await fetch('/api/me');
+  if (r.ok) { const d = await r.json(); $('authOverlay').classList.remove('show'); await bootUser(d); }
+  else showAuth();
+})();
+</script>
+</body>
+</html>
