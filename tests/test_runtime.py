@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -347,6 +348,40 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
             self.assertEqual(tools.verified_skill_url("https://github.com/anthropics/skills/blob/main/skills/demo/SKILL.md"),
                              ("https://raw.githubusercontent.com/anthropics/skills/main/skills/demo/SKILL.md", "demo"))
 
+    def test_feed_links_and_summary_cleanup(self):
+        atom = ('<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>News</title>'
+                '<link href="https://example.org/one"/></entry></feed>')
+        self.assertIn("URL: https://example.org/one", tools._parse_rss_xml(atom))
+        rss = ("<rss><channel><title>Daily</title><item><title>News</title>"
+               "<description>News</description><link>https://example.org/two</link></item>"
+               "<item><title>Later</title></item></channel></rss>")
+        self.assertEqual(tools._parse_rss_xml(rss, 1), "Feed: Daily\nTitle: News\nURL: https://example.org/two\n---")
+
+    def test_file_search_outline_and_edit_guards(self):
+        runtime = self.session().runtime
+        root = runtime.workspace_dir
+        (root / "src").mkdir()
+        (root / ".git").mkdir()
+        (root / ".git" / "ignored.py").write_text("needle")
+        (root / "src" / "data.py").write_bytes(b"needle\x00")
+        file = root / "src" / "demo.py"
+        file.write_text("class Demo:\n    async def run(self):\n        return 'needle needle'\n")
+        self.assertEqual(runtime.find_files("src/*.py"), "src/data.py\nsrc/demo.py")
+        self.assertIn("  L2-L3: def run(self)", runtime.file_outline("src/demo.py"))
+        hits = runtime.grep_search("needle", file_glob="*.py", context_lines=1)
+        self.assertIn(">     3 |", hits)
+        self.assertNotIn("ignored.py", hits)
+        self.assertNotIn("data.py", hits)
+        self.assertIn("Read-before-edit", runtime.edit("src/demo.py", "needle", "new"))
+        runtime.read("src/demo.py")
+        self.assertIn("matches 2 times", runtime.edit("src/demo.py", "needle", "new"))
+        self.assertIn("1 occurrence", runtime.edit("src/demo.py", "needle", "new", 1))
+        file.write_text("needle needle")
+        self.assertIn("Stale-file", runtime.edit("src/demo.py", "needle", "new", "all"))
+        runtime.read_range("src/demo.py")
+        self.assertIn("2 occurrence", runtime.edit("src/demo.py", "needle", "new", "all"))
+        self.assertEqual(file.read_text(), "new new")
+
     def test_bounded_reads_and_netrc_redaction(self):
         runtime = self.session().runtime
         file = runtime.workspace_dir / "large"
@@ -504,6 +539,57 @@ with tempfile.TemporaryDirectory() as root, patch("wrapper.call_llm") as llm:
                     self.assertNotIn(key, server._WORKERS)
                     self.assertEqual(session.session_dir.exists(), not delete)
                     self.assertEqual(session.status, "idle")
+
+    def test_model_retry_and_cancellation(self):
+        from internal_tools import llm
+
+        stop = threading.Event()
+        with patch.object(llm, "_request_model", side_effect=[
+            (429, {"retry-after": "0"}, "busy"), (200, {}, '{"choices": []}'),
+        ]) as request:
+            result, _ = llm.call_llm([], [], CFG, cancel_event=stop)
+            self.assertEqual(result, {"choices": []})
+            self.assertEqual(request.call_count, 2)
+        with patch.object(llm, "_request_model", return_value=(503, {}, "busy")) as request:
+            with self.assertRaisesRegex(RuntimeError, "1 attempts"):
+                llm.call_llm([], [], CFG, max_attempts=1)
+            request.assert_called_once()
+        stop.set()
+        with self.assertRaises(wrapper.RunCancelledError):
+            llm.call_llm([], [], CFG, cancel_event=stop)
+
+    def test_model_cancellation_closes_pending_request(self):
+        from internal_tools import llm
+
+        started = threading.Event()
+        release = threading.Event()
+        stop = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"{")
+                started.set()
+                release.wait(3)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+            thread = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": 0.05})
+            thread.start()
+            try:
+                cfg = dict(CFG, url=f"http://127.0.0.1:{http.server_port}/chat")
+                with ThreadPoolExecutor(1) as pool:
+                    future = pool.submit(llm.call_llm, [], [], cfg, cancel_event=stop)
+                    self.assertTrue(started.wait(2))
+                    stop.set()
+                    with self.assertRaises(wrapper.RunCancelledError):
+                        future.result(1)
+            finally:
+                release.set()
+                http.shutdown()
+                thread.join()
 
     def test_slow_http_body_respects_deadline(self):
         release = threading.Event()

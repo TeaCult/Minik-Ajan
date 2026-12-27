@@ -21,7 +21,7 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Callable, Literal, NamedTuple
+from typing import Any, Callable, Iterator, Literal, NamedTuple
 
 import requests
 
@@ -45,58 +45,46 @@ def _strip_html_tags(raw: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+def _feed_item(item: ET.Element, *, atom: bool) -> str:
+    def field(name: str) -> str:
+        return _strip_html_tags(item.findtext(f"{{*}}{name}") or "")
+
+    title = field("title")
+    published = field("updated" if atom else "pubDate")
+    summary = field("summary" if atom else "description")[:360]
+    if not atom and summary.lower() == title.lower():
+        summary = ""
+    # An Atom link can have an href but no children, so test for None explicitly.
+    link = item.find("{*}link")
+    url = ""
+    if link is not None:
+        url = link.get("href", "") if atom else link.text or ""
+    fields = (
+        ("Source", "" if atom else field("source")),
+        ("Published", published), ("Summary", summary), ("URL", url.strip()),
+    )
+    lines = [f"Title: {title}"]
+    lines.extend(f"{label}: {value}" for label, value in fields if value)
+    return "\n".join(lines) + "\n---"
+
+
 def _parse_rss_xml(xml_text: str, max_items: int = 20) -> str | None:
-    """Parse RSS 2.0 or Atom XML feeds cleanly without BeautifulSoup XML warnings or HTML tag noise."""
-    s = (xml_text or "").lstrip()
-    if not (s.startswith("<?xml") or s.startswith("<rss") or s.startswith("<feed")):
+    """Extract plain text from RSS and Atom without treating ordinary HTML as a feed."""
+    text = (xml_text or "").lstrip()
+    if not text.startswith(("<?xml", "<rss", "<feed")):
         return None
     try:
-        root = ET.fromstring(s)
-    except Exception:
+        root = ET.fromstring(text)
+    except (ET.ParseError, LookupError, ValueError):
         return None
-    lines: list[str] = []
-    # RSS 2.0 <channel>/<item>
-    items = root.findall(".//item")
-    if items:
-        chan_title = _strip_html_tags(root.findtext("./channel/title") or "")
-        if chan_title:
-            lines.append(f"Feed: {chan_title}")
-        for it in items[:max_items]:
-            title = _strip_html_tags(it.findtext("title") or "")
-            pub = _strip_html_tags(it.findtext("pubDate") or "")
-            src = _strip_html_tags(it.findtext("source") or "")
-            desc = _strip_html_tags(it.findtext("description") or "")[:360]
-            link = (it.findtext("link") or "").strip()
-            block = [f"Title: {title}"]
-            if src:
-                block.append(f"Source: {src}")
-            if pub:
-                block.append(f"Published: {pub}")
-            if desc and desc.lower() != title.lower():
-                block.append(f"Summary: {desc}")
-            if link:
-                block.append(f"URL: {link}")
-            lines.append("\n".join(block) + "\n---")
-        return "\n".join(lines) if lines else None
-    # Atom <entry>
-    entries = root.findall(".//{http://www.w3.org/2005/Atom}entry") or root.findall(".//entry")
-    if entries:
-        for ent in entries[:max_items]:
-            title = _strip_html_tags(ent.findtext("{http://www.w3.org/2005/Atom}title") or ent.findtext("title") or "")
-            pub = _strip_html_tags(ent.findtext("{http://www.w3.org/2005/Atom}updated") or ent.findtext("updated") or "")
-            summ = _strip_html_tags(ent.findtext("{http://www.w3.org/2005/Atom}summary") or ent.findtext("summary") or "")[:360]
-            link_el = ent.find("{http://www.w3.org/2005/Atom}link") or ent.find("link")
-            link = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
-            block = [f"Title: {title}"]
-            if pub:
-                block.append(f"Published: {pub}")
-            if summ:
-                block.append(f"Summary: {summ}")
-            if link:
-                block.append(f"URL: {link}")
-            lines.append("\n".join(block) + "\n---")
-        return "\n".join(lines) if lines else None
-    return None
+    items = root.findall(".//{*}item")
+    if not items:
+        entries = root.findall(".//{*}entry")
+        return "\n".join(_feed_item(entry, atom=True) for entry in entries[:max_items]) or None
+    title = _strip_html_tags(root.findtext("./{*}channel/{*}title") or "")
+    lines = [f"Feed: {title}"] if title else []
+    lines.extend(_feed_item(item, atom=False) for item in items[:max_items])
+    return "\n".join(lines) or None
 
 
 _SEARCH_ROT_LOCK = threading.Lock()
@@ -220,40 +208,42 @@ def _next_search_order(has_serper: bool, has_brave: bool) -> list[str]:
     return pool + ["gnews"]
 
 
+def _netrc_fallback(path: Path, hosts: tuple[str, ...]) -> str:
+    """Recover a matching entry when an unrelated credential breaks the standard parser."""
+    raw = read_regular_file(path.resolve(), 1024 * 1024).decode("utf-8", errors="ignore")
+    wanted = {host.lower() for host in hosts}
+    machine = ""
+    for line in raw.splitlines():
+        words = iter(line.split())
+        for word in words:
+            if word.startswith("#"):
+                break
+            token = word.lower()
+            if token == "machine":
+                machine = next(words, "").lower()
+            elif token == "default":
+                machine = ""
+            elif token == "password":
+                value = next(words, "").strip("'\"")
+                if machine in wanted:
+                    return value
+    return ""
+
+
 def get_api_key_from_netrc(hosts: tuple[str, ...]) -> str:
-    """Resolve an API key from ~/.netrc for any matching host (with resilient fallback if another entry has non-RFC tokens)."""
-    netrc_path = Path.home() / ".netrc"
-    if not netrc_path.exists():
-        return ""
+    path = Path.home() / ".netrc"
     try:
-        parsed = netrc.netrc(str(netrc_path))
+        parsed = netrc.netrc(str(path))
         for host in hosts:
             auth = parsed.authenticators(host)
             if auth and auth[2]:
                 return auth[2].strip()
-    except Exception:
+    except (OSError, ValueError, netrc.NetrcParseError):
         pass
-    # Recover valid entries when unrelated credentials break the standard parser.
     try:
-        raw = read_regular_file(netrc_path.resolve(), 1024 * 1024).decode("utf-8", errors="ignore")
-        wanted = {h.lower() for h in hosts}
-        machine = ""
-        for line in raw.splitlines():
-            words = iter(line.split())
-            for word in words:
-                if word.startswith("#"):
-                    break
-                if word.lower() == "machine":
-                    machine = next(words, "").lower()
-                elif word.lower() == "default":
-                    machine = ""
-                elif word.lower() == "password":
-                    value = next(words, "").strip(chr(39) + chr(34))
-                    if machine in wanted:
-                        return value
+        return _netrc_fallback(path, hosts)
     except (OSError, ValueError):
-        pass
-    return ""
+        return ""
 
 
 def get_openrouter_api_key_from_netrc() -> str:
@@ -713,36 +703,36 @@ def resolve_sandbox_path(
 # Why pinned skills over one-off tool outputs:
 #   Tool observations get truncated/dropped during compaction; pinned skills stay anchored in system context.
 # ==========================================
-def _parse_skill_frontmatter(md_text: str, fallback_name: str) -> tuple[str, str, str]:
-    """Extract (name, description, body) from YAML frontmatter SKILL.md."""
-    name = fallback_name
-    desc = ""
-    body = md_text
-    if md_text.startswith("---"):
-        parts = md_text.split("---", 2)
-        if len(parts) == 3:
-            raw_meta, body = parts[1].strip(), parts[2].strip()
-            meta = None
-            if yaml is not None:
-                try:
-                    meta = yaml.safe_load(raw_meta)
-                except Exception:
-                    meta = None
+def _skill_metadata(raw: str) -> dict:
+    if yaml is not None:
+        try:
+            meta = yaml.safe_load(raw)
             if isinstance(meta, dict):
-                name = str(meta.get("name") or fallback_name).strip()
-                desc = str(meta.get("description") or "").strip()
-            else:
-                for line in raw_meta.splitlines():
-                    if ":" in line:
-                        k, v = line.split(":", 1)
-                        if k.strip() == "name" and v.strip():
-                            name = v.strip().strip('"\'')
-                        elif k.strip() == "description" and v.strip():
-                            desc = v.strip().strip('"\'')
-    if not desc:
-        first_line = next((ln.strip("# ").strip() for ln in body.splitlines() if ln.strip()), "Local skill")
-        desc = first_line[:160]
-    return name, desc, body
+                return meta
+        except yaml.YAMLError:
+            pass
+    # Keep simple key/value skills usable without PyYAML or with malformed YAML.
+    fields = {}
+    for line in raw.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and value.strip():
+            fields[key.strip()] = value.strip().strip("'\"")
+    return fields
+
+
+def _parse_skill_frontmatter(md_text: str, fallback_name: str) -> tuple[str, str, str]:
+    """Extract name, description and body from a SKILL.md file."""
+    parts = md_text.split("---", 2)
+    meta, body = {}, md_text
+    if md_text.startswith("---") and len(parts) == 3:
+        meta = _skill_metadata(parts[1].strip())
+        body = parts[2].strip()
+    name = str(meta.get("name") or fallback_name).strip()
+    description = str(meta.get("description") or "").strip()
+    if not description:
+        first_line = next((line.strip("# ").strip() for line in body.splitlines() if line.strip()), "Local skill")
+        description = first_line[:160]
+    return name, description, body
 
 
 class SkillRegistry:
@@ -934,17 +924,21 @@ class ToolRuntime:
         self.fallback_notice = f"{reason[:180]} Fell back to workspace-contained Folder mode."
         return True, "folder_fallback"
 
+    def _container_running(self) -> bool:
+        if not self.container_name:
+            return False
+        check = self.control.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", self.container_name],
+            capture_output=True, text=True, timeout=5,
+        )
+        return check.returncode == 0 and check.stdout.strip() == "true"
+
     def _ensure_docker_container(self) -> tuple[bool, str]:
         self.control.check()
         if self.execution_mode != "docker":
             return True, "folder_mode"
-        if self.container_name:
-            chk = self.control.run(
-                ["docker", "inspect", "-f", "{{.State.Running}}", self.container_name],
-                capture_output=True, text=True, timeout=5,
-            )
-            if chk.returncode == 0 and chk.stdout.strip() == "true":
-                return True, self.container_name
+        if self._container_running():
+            return True, self.container_name
         if not self._owns_container:
             return False, "ERROR: Shared Docker container is unavailable."
         if self.container_name:
@@ -1047,6 +1041,15 @@ class ToolRuntime:
         if rel not in self.modified_files:
             self.modified_files.append(rel)
 
+    def _invoke_tool(self, handler: Callable, arguments: dict | list) -> str:
+        if isinstance(arguments, dict):
+            result = handler(self, **arguments)
+        elif isinstance(arguments, list):
+            result = handler(self, *arguments)
+        else:
+            result = handler(self, arguments)
+        return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+
     def dispatch(self, name: str, arguments: dict[str, Any] | list[Any]) -> tuple[str, float]:
         """Dispatch tool call with mechanical /plan gate, permission checks, and secret redaction."""
         self.control.check()
@@ -1072,13 +1075,7 @@ class ToolRuntime:
                 return f"PERMISSION_DENIED: User rejected {name}.", (time.perf_counter() - t0) * 1000.0
 
         try:
-            if isinstance(arguments, dict):
-                out = tool.handler(self, **arguments)
-            elif isinstance(arguments, list):
-                out = tool.handler(self, *arguments)
-            else:
-                out = tool.handler(self, arguments)
-            out_str = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
+            out_str = self._invoke_tool(tool.handler, arguments)
         except (RunCancelledError, BudgetExceededError):
             raise
         except TypeError as te:
@@ -1131,50 +1128,57 @@ class ToolRuntime:
         return (f"[{path}: showing lines 1-{end} of {total}]\n{body}\n"
                 f"[Truncated: call read_range('{path}', {end + 1}, {min(total, end + 200)}) or file_outline('{path}')]")
 
+    @staticmethod
+    def _python_symbols(nodes: list[ast.stmt], indent: str = "") -> Iterator[str]:
+        for node in nodes:
+            location = f"{indent}L{node.lineno}-L{node.end_lineno}"
+            if isinstance(node, ast.ClassDef) and not indent:
+                yield f"{location}: class {node.name}"
+                yield from ToolRuntime._python_symbols(node.body, "  ")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = ", ".join(arg.arg for arg in node.args.args)
+                yield f"{location}: def {node.name}({args})"
+
     def file_outline(self, path: str) -> str:
-        """Return structural outline (classes/functions/headings + line ranges) so model jumps straight to read_range."""
+        """Give read_range line numbers for symbols and headings."""
         ok, target = self._resolve(path, "file_outline")
         if not ok:
             return str(target)
         try:
             text = read_regular_file(target).decode("utf-8", errors="replace")
             lines = text.splitlines()
-            total = len(lines)
+            heading = f"Outline of {path} ({len(lines)} lines)"
             ext = target.suffix.lower()
-            out: list[str] = [f"[Outline of {path} ({total} lines)]"]
-
             if ext == ".py":
                 tree = ast.parse(text, filename=str(target))
-                for node in tree.body:
-                    if isinstance(node, ast.ClassDef):
-                        out.append(f"L{node.lineno}-L{node.end_lineno}: class {node.name}")
-                        for sub in node.body:
-                            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                                args = ", ".join(a.arg for a in sub.args.args)
-                                out.append(f"  L{sub.lineno}-L{sub.end_lineno}: def {sub.name}({args})")
-                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        args = ", ".join(a.arg for a in node.args.args)
-                        out.append(f"L{node.lineno}-L{node.end_lineno}: def {node.name}({args})")
-                return "\n".join(out) if len(out) > 1 else f"[Outline of {path} ({total} lines): no top-level defs/classes]"
-
-            if ext in (".md", ".markdown"):
-                for idx, ln in enumerate(lines, 1):
-                    if re.match(r"^#{1,6}\s+", ln):
-                        out.append(f"L{idx}: {ln.strip()}")
-                return "\n".join(out) if len(out) > 1 else f"[Outline of {path} ({total} lines): no markdown headings]"
-
-            # Generic fallback for JS/TS/Go/Rust/C/Shell/etc.
-            pat = re.compile(
-                r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class|def|fn|func|struct|interface|type)\s+[A-Za-z_][A-Za-z0-9_]*"
-            )
-            for idx, ln in enumerate(lines, 1):
-                if pat.match(ln):
-                    out.append(f"L{idx}: {ln.strip()[:120]}")
-            return "\n".join(out) if len(out) > 1 else f"[Outline of {path} ({total} lines): no symbols matched]"
-        except SyntaxError as se:
-            return f"SYNTAX_ERROR in {path} at line {se.lineno}: {se.msg}"
-        except Exception as exc:
+                symbols = list(self._python_symbols(tree.body))
+                empty = "no top-level defs/classes"
+            else:
+                markdown = ext in (".md", ".markdown")
+                pattern = re.compile(r"^#{1,6}\s+" if markdown else (
+                    r"^\s*(?:export\s+)?(?:async\s+)?"
+                    r"(?:function|class|def|fn|func|struct|interface|type)\s+[A-Za-z_]\w*"
+                ))
+                symbols = [
+                    f"L{index}: {line.strip() if markdown else line.strip()[:120]}"
+                    for index, line in enumerate(lines, 1) if pattern.match(line)
+                ]
+                empty = "no markdown headings" if markdown else "no symbols matched"
+            if not symbols:
+                return f"[{heading}: {empty}]"
+            return "\n".join([f"[{heading}]", *symbols])
+        except SyntaxError as exc:
+            return f"SYNTAX_ERROR in {path} at line {exc.lineno}: {exc.msg}"
+        except (OSError, ValueError) as exc:
             return f"ERROR outlining {path}: {exc}"
+
+    def _walk_files(self, target: Path) -> Iterator[Path]:
+        """Share traversal order and pruning. Stop walking as soon as the caller has enough."""
+        for root, dirs, files in os.walk(target):
+            dirs[:] = sorted(name for name in dirs if name not in SKIP_DIRS)
+            for name in sorted(files):
+                self.control.check()
+                yield Path(root) / name
 
     def find_files(self, pattern: str = "*", path: str = ".", max_results: int | str = 100) -> str:
         """Recursively find files matching glob or substring, skipping noisy dirs."""
@@ -1186,24 +1190,28 @@ class ToolRuntime:
         except ValueError:
             limit = 100
         matches: list[str] = []
-        has_wild = any(ch in pattern for ch in ("*", "?", "["))
-        try:
-            for root, dirs, files in os.walk(target):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-                for fname in sorted(files):
-                    rel = str((Path(root) / fname).relative_to(target))
-                    matched = (
-                        fnmatch.fnmatch(fname, pattern) or fnmatch.fnmatch(rel, pattern)
-                        if has_wild
-                        else (pattern.lower() in rel.lower())
-                    )
-                    if matched:
-                        matches.append(rel)
-                        if len(matches) >= limit:
-                            return "\n".join(matches) + f"\n... (truncated at {limit})"
-            return "\n".join(matches) if matches else f"No files matched '{pattern}' under {path}."
-        except Exception as exc:
-            return f"ERROR in find_files: {exc}"
+        has_wild = any(ch in pattern for ch in "*?[")
+        for file in self._walk_files(target):
+            rel = str(file.relative_to(target))
+            matched = (
+                fnmatch.fnmatch(file.name, pattern) or fnmatch.fnmatch(rel, pattern)
+                if has_wild else pattern.lower() in rel.lower()
+            )
+            if matched:
+                matches.append(rel)
+                if len(matches) >= limit:
+                    return "\n".join(matches) + f"\n... (truncated at {limit})"
+        return "\n".join(matches) if matches else f"No files matched '{pattern}' under {path}."
+
+    @staticmethod
+    def _grep_match(path: str, lines: list[str], index: int, context: int) -> str:
+        if not context:
+            return f"{path}:{index + 1}: {lines[index].strip()[:200]}"
+        block = [f"-- {path}:{index + 1} --"]
+        for pos in range(max(0, index - context), min(len(lines), index + context + 1)):
+            mark = ">" if pos == index else " "
+            block.append(f"{mark} {pos + 1:5d} | {lines[pos][:200]}")
+        return "\n".join(block)
 
     def grep_search(
         self,
@@ -1227,41 +1235,23 @@ class ToolRuntime:
         except re.error:
             rx = re.compile(re.escape(pattern))
 
-        files_to_scan: list[Path] = []
-        if target.is_file():
-            files_to_scan.append(target)
-        else:
-            for root, dirs, files in os.walk(target):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-                for fname in sorted(files):
-                    if fnmatch.fnmatch(fname, file_glob):
-                        files_to_scan.append(Path(root) / fname)
-
+        files = [target] if target.is_file() else (
+            file for file in self._walk_files(target) if fnmatch.fnmatch(file.name, file_glob)
+        )
         hits: list[str] = []
-        match_count = 0
-        for fpath in files_to_scan:
+        for file in files:
             try:
-                raw = read_regular_file(fpath, 2_000_000)
-                if b"\x00" in raw[:4096]:
-                    continue
-                lines = raw.decode("utf-8", errors="replace").splitlines()
-            except Exception:
+                raw = read_regular_file(file, 2_000_000)
+            except (OSError, ValueError):
                 continue
-            rel = str(fpath.relative_to(self.workspace_dir)) if self.workspace_dir in fpath.parents else str(fpath)
-            for idx, line in enumerate(lines):
+            if b"\x00" in raw[:4096]:
+                continue
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            rel = str(file.relative_to(self.workspace_dir)) if self.workspace_dir in file.parents else str(file)
+            for index, line in enumerate(lines):
                 if rx.search(line):
-                    match_count += 1
-                    if ctx == 0:
-                        hits.append(f"{rel}:{idx + 1}: {line.strip()[:200]}")
-                    else:
-                        lo = max(0, idx - ctx)
-                        hi = min(len(lines) - 1, idx + ctx)
-                        block = [f"-- {rel}:{idx + 1} --"]
-                        for j in range(lo, hi + 1):
-                            mark = ">" if j == idx else " "
-                            block.append(f"{mark} {j + 1:5d} | {lines[j][:200]}")
-                        hits.append("\n".join(block))
-                    if match_count >= limit:
+                    hits.append(self._grep_match(rel, lines, index, ctx))
+                    if len(hits) >= limit:
                         return "\n".join(hits) + f"\n... (truncated at {limit} matches)"
         return "\n".join(hits) if hits else f"No matches for /{pattern}/ under {path}."
 
@@ -1314,6 +1304,26 @@ class ToolRuntime:
         except Exception as e:
             return f"ERROR appending {path}: {e}"
 
+    @staticmethod
+    def _edit_preview(path: str, before: str, after: str) -> str:
+        diff = list(difflib.unified_diff(
+            before.splitlines(), after.splitlines(), fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="", n=2
+        ))
+        preview = "\n".join(diff[:60])
+        if len(diff) > 60:
+            preview += f"\n... ({len(diff) - 60} more diff lines)"
+        return preview
+
+    def _edit_guard(self, path: str, target: Path, raw: bytes) -> str | None:
+        if not self.strict_read_before_edit:
+            return None
+        seen_hash = self.read_hashes.get(str(target))
+        if seen_hash is None:
+            return f"ERROR: Read-before-edit guard blocked '{path}'. Call read_range('{path}', ...) first."
+        if seen_hash != _sha256_bytes(raw):
+            return f"ERROR: Stale-file guard blocked '{path}' (file changed since last read). Re-read first."
+        return None
+
     def edit(self, path: str, old: str, new: str, occurrence: int | str = "unique") -> str:
         """Strict anti-hallucination editor: read-before-edit hash guard, loud miss/ambiguity errors, unified diff."""
         ok, target = self._resolve(path, "edit")
@@ -1326,47 +1336,30 @@ class ToolRuntime:
 
         try:
             raw = read_regular_file(target)
-            current_hash = _sha256_bytes(raw)
-            if self.strict_read_before_edit:
-                seen_hash = self.read_hashes.get(str(target))
-                if seen_hash is None:
-                    return f"ERROR: Read-before-edit guard blocked '{path}'. Call read_range('{path}', ...) first."
-                if seen_hash != current_hash:
-                    return f"ERROR: Stale-file guard blocked '{path}' (file changed since last read). Re-read first."
-
+            error = self._edit_guard(path, target, raw)
+            if error:
+                return error
             content = raw.decode("utf-8", errors="replace")
             count = content.count(old)
             if count == 0:
                 return f"ERROR: Target text not found in '{path}'. Verify exact lines with read_range('{path}', ...)."
 
-            occ_str = str(occurrence).strip().lower()
-            if occ_str == "unique" and count > 1:
+            mode = str(occurrence).strip().lower()
+            if mode == "unique" and count > 1:
                 return f"ERROR: Target text matches {count} times in '{path}'. Add more context lines or set occurrence='all'."
-            if occ_str == "all":
-                new_content, replaced = content.replace(old, new), count
-            elif occ_str == "unique":
-                new_content, replaced = content.replace(old, new, 1), 1
-            else:
-                try:
-                    occ_int = int(occ_str)
-                except ValueError:
-                    return f"ERROR: occurrence '{occurrence}' must be 'unique', 'all', or an integer."
-                new_content = content.replace(old, new, occ_int)
-                replaced = min(count, occ_int) if occ_int >= 0 else count
+            try:
+                limit = int({"unique": 1, "all": -1}.get(mode, mode))
+            except ValueError:
+                return f"ERROR: occurrence '{occurrence}' must be 'unique', 'all', or an integer."
+            new_content = content.replace(old, new, limit)
+            replaced = count if limit < 0 else min(count, limit)
 
             if new_content == content:
                 return f"WARNING: No changes made to '{path}' (old and new text identical)."
 
             target.write_text(new_content, encoding="utf-8")
             self._record_modified(target)
-            diff_lines = list(
-                difflib.unified_diff(
-                    content.splitlines(), new_content.splitlines(), fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="", n=2
-                )
-            )
-            preview = "\n".join(diff_lines[:60])
-            if len(diff_lines) > 60:
-                preview += f"\n... ({len(diff_lines) - 60} more diff lines)"
+            preview = self._edit_preview(path, content, new_content)
             return f"Edited {path} ({replaced} occurrence(s)):\n{preview}"
         except Exception as e:
             return f"ERROR editing {path}: {e}"
@@ -1556,6 +1549,33 @@ class ToolRuntime:
             env["PATH"] = f"{workspace}/.venv/bin:" + env["PATH"]
         return [*sandbox, "--", *argv]
 
+    @staticmethod
+    def _sudo_argv(command: str) -> list[str]:
+        """Only feed a password directly to sudo, never to a shell pipeline."""
+        words = shlex.split(command)
+        if len(words) < 2 or words[0] not in ("sudo", "/usr/bin/sudo", "/bin/sudo"):
+            raise ValueError("Use a direct sudo command for password entry.")
+        if any(token in command for token in (";", "|", "&", ">", "<", "\n", "$", chr(96))):
+            raise ValueError("Password entry requires a single direct sudo command.")
+        return ["/usr/bin/sudo", "-S", *words[1:]]
+
+    def _run_in_docker(self, command: str, timeout: int) -> str | None:
+        """Return None only when the operator explicitly allowed a fallback to Folder mode."""
+        ok, _ = self._check_permission("DOCKER_EXEC", "docker exec: " + command)
+        if not ok:
+            return "PERMISSION_DENIED: User rejected container command."
+        running, info = self.ensure_docker_container()
+        if not running:
+            return info
+        if self.execution_mode == "docker":
+            return self._docker_exec(command, timeout)
+        return None
+
+    def _command_argv(self, argv: list[str], command: str, password: str, env: dict[str, str]) -> list[str]:
+        if self.access_scope != "host":
+            return self._workspace_command(argv, env)
+        return self._sudo_argv(command) if password else argv
+
     def _execute_command(self, argv: list[str], category: str, timeout: int | str, *, command: str = "") -> str:
         try:
             t_sec = max(5, min(300, int(timeout)))
@@ -1564,30 +1584,16 @@ class ToolRuntime:
         detail = command or shlex.join(argv)
         try:
             if self.execution_mode == "docker":
-                ok, _ = self._check_permission("DOCKER_EXEC", "docker exec: " + detail)
-                if not ok:
-                    return "PERMISSION_DENIED: User rejected container command."
-                running, info = self.ensure_docker_container()
-                if not running:
-                    return info
-                if self.execution_mode == "docker":
-                    return self._docker_exec(command, t_sec)
+                result = self._run_in_docker(command, t_sec)
+                if result is not None:
+                    return result
             host = self.access_scope == "host"
             needs_sudo = host and bool(re.search(r"(?<![\w-])(sudo|su|pkexec|apt|apt-get|pacman|systemctl)(?![\w-])", command))
             ok, password = self._check_permission("SUDO_COMMAND" if needs_sudo else category, detail, requires_sudo=needs_sudo)
             if not ok:
                 return "PERMISSION_DENIED: User rejected command."
             env = command_env()
-            if not host:
-                argv = self._workspace_command(argv, env)
-            if password:
-                # Only feed a password directly to sudo, never to a shell pipeline.
-                words = shlex.split(command)
-                if not words or words[0] not in ("sudo", "/usr/bin/sudo", "/bin/sudo") or len(words) < 2:
-                    return "ERROR: Use a direct sudo command for password entry."
-                if any(token in command for token in (";", "|", "&", ">", "<", "\n", "$", chr(96))):
-                    return "ERROR: Password entry requires a single direct sudo command."
-                argv = ["/usr/bin/sudo", "-S", *words[1:]]
+            argv = self._command_argv(argv, command, password, env)
             res = self.control.run(argv, input=password + "\n" if password else None,
                                    text=True, capture_output=True, cwd=str(self.workspace_dir), timeout=t_sec, env=env)
             output = self._command_output(res)
@@ -1596,6 +1602,8 @@ class ToolRuntime:
             return f"TIMEOUT: Command exceeded {t_sec}s limit: {detail}"
         except (RunCancelledError, BudgetExceededError):
             raise
+        except ValueError as exc:
+            return f"ERROR: {exc}"
         except Exception as exc:
             return f"Execution failed: {exc}"
 
@@ -1609,6 +1617,35 @@ class ToolRuntime:
         except Exception as exc:
             return f"HTTP request failed: {exc}"
 
+    def _wait_for_search(self, provider: str) -> bool:
+        intervals = {"serper": 0.35, "brave": 1.05, "ddg": _DDG_MIN_INTERVAL_S}
+        if provider not in intervals:
+            return True
+        delay = _provider_ready(provider, intervals[provider])
+        if delay is None:
+            return False
+        self.control.wait(delay)
+        return True
+
+    def _search_news(self, query: str, num: int, is_tr: bool, headers: dict) -> list[str]:
+        locale = "hl=tr&gl=TR&ceid=TR:tr" if is_tr else "hl=en-US&gl=US&ceid=US:en"
+        url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&{locale}"
+        response = self.control.request("GET", url, headers=headers, timeout=4.5)
+        response.raise_for_status()
+        rss = _parse_rss_xml(response.text, max_items=max(3, num))
+        return [rss] if rss else []
+
+    @staticmethod
+    def _search_failure(provider: str, exc: Exception) -> str:
+        if isinstance(exc, ImportError):
+            return "DuckDuckGo requires beautifulsoup4. Install requirements.txt."
+        if provider == "ddg":
+            _trip_provider(provider, _DDG_COOLDOWN_S)
+        elif provider != "gnews":
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            _trip_provider(provider, 120 if status in (401, 403, 429) else 45)
+        return f"{provider}: {exc}"
+
     def web_search(self, query: str, num_results: str | int = "5") -> str:
         num = max(1, min(15, int(num_results)))
         is_tr = bool(_TR_QUERY_RE.search(query))
@@ -1618,7 +1655,6 @@ class ToolRuntime:
         }
         _global_search_throttle(self.control)
         order = _next_search_order(bool(keys["serper"]), bool(keys["brave"]))
-        intervals = {"serper": 0.35, "brave": 1.05, "ddg": _DDG_MIN_INTERVAL_S}
         headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"}
         results, failures = [], []
         for provider in order:
@@ -1626,38 +1662,22 @@ class ToolRuntime:
             need = num - len(results)
             if need <= 0:
                 break
-            if provider in intervals:
-                delay = _provider_ready(provider, intervals[provider])
-                if delay is None:
-                    failures.append(f"{provider} cooling down or rate limited")
-                    continue
-                self.control.wait(delay)
+            if not self._wait_for_search(provider):
+                failures.append(f"{provider} cooling down or rate limited")
+                continue
             try:
                 if provider == "ddg":
                     results.extend(_search_ddg(query, need, headers, self.control))
                 elif provider == "gnews":
-                    locale = "hl=tr&gl=TR&ceid=TR:tr" if is_tr else "hl=en-US&gl=US&ceid=US:en"
-                    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&{locale}"
-                    result = self.control.request("GET", url, headers=headers, timeout=4.5)
-                    result.raise_for_status()
-                    rss = _parse_rss_xml(result.text, max_items=max(3, need))
-                    if rss:
-                        results.append(rss)
+                    results.extend(self._search_news(query, need, is_tr, headers))
                 else:
                     results.extend(_search_provider(provider, query, need, is_tr, keys[provider], self.control))
                     if len(results) >= min(3, num):
                         break
             except (RunCancelledError, BudgetExceededError):
                 raise
-            except ImportError:
-                failures.append("DuckDuckGo requires beautifulsoup4. Install requirements.txt.")
             except Exception as exc:
-                failures.append(f"{provider}: {exc}")
-                if provider == "ddg":
-                    _trip_provider(provider, _DDG_COOLDOWN_S)
-                elif provider != "gnews":
-                    status = getattr(getattr(exc, "response", None), "status_code", None)
-                    _trip_provider(provider, 120 if status in (401, 403, 429) else 45)
+                failures.append(self._search_failure(provider, exc))
         if results:
             return "\n".join(results[:num])
         return "Search failed: " + "; ".join(failures) if failures else "No results found"

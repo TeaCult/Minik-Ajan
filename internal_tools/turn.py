@@ -1,4 +1,4 @@
-"""Turn for Minik-Ajan."""
+"""Tool-call parsing, context management, and guards shared by all turns."""
 
 from __future__ import annotations
 
@@ -40,6 +40,43 @@ def is_tool_failure(out_str: str) -> bool:
     return False
 
 
+# Tool-specific narration is data so adding a tool does not grow the turn loop.
+_INTENTS = {
+    "web_search": ("Searching the web", "gather live information"),
+    "web_fetch_txt": ("Fetching web page", "read source details"),
+    "invoke_subagent": ("Delegating to sub-agent", "run specialist analysis"),
+    "timestamp": ("Checking current timestamp", "anchor time-sensitive lookup"),
+    "finish": ("Finalizing task output", "deliver the verified summary"),
+    "edit": ("Updating", "apply the requested changes"),
+    "write": ("Updating", "apply the requested changes"),
+}
+for _name in ("read_range", "file_outline", "grep_search", "find_files", "git_diff"):
+    _INTENTS[_name] = ("Inspecting", "understand current workspace state")
+for _name in ("run_python_script", "run_shell_command", "run_shell_script"):
+    _INTENTS[_name] = ("Running", "execute and verify behavior")
+
+
+def _tool_intent(call: dict) -> tuple[str, str]:
+    function = call.get("function") or {}
+    name = str(function.get("name") or "").strip()
+    if name not in _INTENTS:
+        return f"Calling {name or 'tool'}", "advance the current step"
+    args = _parse_tool_args(function.get("arguments", "{}"))
+    if not isinstance(args, dict):
+        args = {}
+    action, reason = _INTENTS[name]
+    if name == "web_search" and args.get("query"):
+        return f"Searching web for '{str(args['query'])[:50]}'", reason
+    if name == "web_fetch_txt" and args.get("url"):
+        return f"Fetching {str(args['url'])[:60]}", reason
+    if name == "invoke_subagent":
+        return f"{action} {args.get('role', 'specialist')}", reason
+    if action in ("Inspecting", "Updating", "Running"):
+        target = next((args[k] for k in ("path", "pattern", "query", "cmd") if args.get(k)), name)
+        return f"{action} {str(target)[:50]}", reason
+    return action, reason
+
+
 def _synthesize_intent_line(
     content: str,
     reasoning: str,
@@ -51,48 +88,9 @@ def _synthesize_intent_line(
     if clean_c and re.search(r"\b(in order to|so that|to verify|için|amacıyla)\b", clean_c, flags=re.I):
         return clean_c[:220]
 
-    actions: list[str] = []
-    reasons: list[str] = []
-    for tc in tool_calls[:3]:
-        fn = tc.get("function") or {}
-        name = str(fn.get("name", "")).strip()
-        args = _parse_tool_args(fn.get("arguments", "{}"))
-        if not isinstance(args, dict):
-            args = {}
-        if name == "web_search":
-            q = str(args.get("query", "")).strip()[:50]
-            actions.append(f"Searching web for '{q}'" if q else "Searching the web")
-            reasons.append("gather live information")
-        elif name == "web_fetch_txt":
-            u = str(args.get("url", "")).strip()[:60]
-            actions.append(f"Fetching {u}" if u else "Fetching web page")
-            reasons.append("read source details")
-        elif name == "invoke_subagent":
-            r = str(args.get("role", "specialist")).strip()
-            actions.append(f"Delegating to sub-agent {r}")
-            reasons.append("run specialist analysis")
-        elif name in ("read_range", "file_outline", "grep_search", "find_files", "git_diff"):
-            p = str(args.get("path") or args.get("pattern") or args.get("query") or "").strip()[:50]
-            actions.append(f"Inspecting {p or name}")
-            reasons.append("understand current workspace state")
-        elif name in ("write", "edit"):
-            p = str(args.get("path", "")).strip()[:50]
-            actions.append(f"Updating {p or 'file'}")
-            reasons.append("apply the requested changes")
-        elif name in ("run_python_script", "run_shell_command", "run_shell_script"):
-            target = str(args.get("path") or args.get("cmd") or name).strip()[:50]
-            actions.append(f"Running {target}")
-            reasons.append("execute and verify behavior")
-        elif name == "timestamp":
-            actions.append("Checking current timestamp")
-            reasons.append("anchor time-sensitive lookup")
-        elif name == "finish":
-            actions.append("Finalizing task output")
-            reasons.append("deliver the verified summary")
-        else:
-            actions.append(f"Calling {name or 'tool'}")
-            reasons.append("advance the current step")
-
+    intents = [_tool_intent(call) for call in tool_calls[:3]]
+    actions = [action for action, _ in intents]
+    reasons = [reason for _, reason in intents]
     action_str = "; ".join(dict.fromkeys(actions)) or f"Running step {step}"
     default_reason = "; ".join(dict.fromkeys(reasons)) or "complete the task"
     if clean_c:
@@ -127,7 +125,7 @@ class _ToolLoopGuard:
         self.recent_sigs: list[str] = []
         self.failed_sigs: Counter[str] = Counter()
         self.transient_sigs: Counter[str] = Counter()
-        self.step_batches: list[tuple[tuple[str, ...], bool]] = []
+        self.step_batches: list[tuple[str, ...]] = []
         self.consecutive_failed_calls: int = 0
         self.total_loop_blocks: int = 0
 
@@ -155,9 +153,11 @@ class _ToolLoopGuard:
             )
         return None
 
-    def record(self, name: str, sig: str, failed: bool, blocked: bool = False, transient: bool = False) -> None:
+    def record_result(self, name: str, sig: str, output: str, blocked: bool) -> bool:
+        failed = blocked or is_tool_failure(output)
+        transient = "timed out" in output.lower() or "timeout" in output.lower()
         self.recent_sigs.append(sig)
-        if failed or blocked:
+        if failed:
             self.failed_sigs[sig] += 1
             if transient and not blocked:
                 self.transient_sigs[sig] += 1
@@ -166,19 +166,22 @@ class _ToolLoopGuard:
             self.consecutive_failed_calls = 0
             if name in MUTATING_TOOLS:
                 self.workspace_epoch += 1
+        return failed
 
-    def check_step_abort(self, step_sigs: list[str], step_all_failed: bool, step_names: list[str]) -> str | None:
+    def check_step_abort(self, step_sigs: list[str], step_names: list[str]) -> str | None:
         """Return a hard-abort reason if the agent is trapped in a multi-tool cycle or failure streak."""
+        if not step_sigs:
+            return None
         batch = tuple(step_sigs)
-        self.step_batches.append((batch, step_all_failed))
+        self.step_batches.append(batch)
         names_preview = ", ".join(step_names[:4]) + ("..." if len(step_names) > 4 else "")
 
         # Period-k batch repeat: 2 consecutive identical batches (unchanged workspace epoch) or 3 in last 6 steps.
-        if batch and len(self.step_batches) >= 2 and self.step_batches[-1][0] == self.step_batches[-2][0]:
+        if len(self.step_batches) >= 2 and self.step_batches[-1] == self.step_batches[-2]:
             return f"Repeating identical tool batch detected ({names_preview} repeated 2 steps in a row with no workspace change)."
 
-        recent_batches = [b for b, _ in self.step_batches[-6:]]
-        if batch and recent_batches.count(batch) >= 3:
+        recent_batches = self.step_batches[-6:]
+        if recent_batches.count(batch) >= 3:
             return f"Repeating multi-tool cycle detected ({names_preview} repeated 3 times in 6 steps)."
 
         if self.total_loop_blocks >= 4:
@@ -311,6 +314,17 @@ class _ToolCall(NamedTuple):
     id: str
     name: str
     args: dict[str, Any] | list[Any]
+
+    @property
+    def malformed(self) -> bool:
+        return isinstance(self.args, dict) and "_raw_parse_error" in self.args
+
+    @property
+    def valid_object(self) -> bool:
+        return isinstance(self.args, dict) and not self.malformed
+
+    def result(self, output: str) -> dict:
+        return {"role": "tool", "tool_call_id": self.id, "name": self.name, "content": output}
 
 
 def parse_tool_calls(raw_calls: list[dict]) -> list[_ToolCall]:

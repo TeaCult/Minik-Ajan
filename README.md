@@ -143,6 +143,7 @@ When pointed at a localhost or LAN endpoint (`127.0.0.1`, `localhost`, RFC1918),
 
 ### Live Interactive Control Center (`server.py`)
 
+- **Markdown replies:** Assistant and team messages support headings, tables, lists, links and copyable code blocks. The browser shows raw HTML and image descriptions as text. Saved messages keep the original Markdown.
 - **Lock-free Stop (`/stop`):** Clicking **Stop** or calling `POST /api/sessions/<id>/stop` interrupts active LLM calls, sub-agents, and tool batches without waiting for the session mutex.
 - **Mid-flight `_inbox` steering:** Messages sent while an agent or swarm is actively running slip straight into `_inbox`, are drained before the next LLM step, and propagate down into active sub-agents.
 - **Foldable per-turn tool tray & full-output switch:** Groups all tool calls within a turn into one collapsible tray and adds an **Output: Trimmed / Full** toggle in the Session Settings sidebar, marking trimmed payloads explicitly with `<ui-show-trimmed>`.
@@ -321,8 +322,17 @@ MINIK_PORT=8090 \
 | [swarm.py](internal_tools/swarm.py) | Optional workers, parallel dispatch and teamwork |
 | [review.py](internal_tools/review.py) | Optional URL grounding, progress critic and goal audit |
 | [resources.py](internal_tools/resources.py) | Optional GPU and Ollama telemetry |
+| [markdown.py](internal_tools/markdown.py) | Markdown parsing for Web UI events |
 | [orchestrator.py](orchestrator.py) | Interactive terminal |
 | [server.py](server.py) and [web/index.html](web/index.html) | HTTP, authentication, approvals, events and browser UI |
+
+To follow a turn, start at `AgentSession.send` in [wrapper.py](wrapper.py), then read `_run_steps` and `_execute_tool_batch`. The tool registry in [simple_robust_tools.py](simple_robust_tools.py) connects the schemas shown to the model with their Python handlers.
+
+Run the regression suite from the repository root after installing the requirements. The tests use temporary workspaces and mock model replies.
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 New sessions start without automatic workers, GPU monitoring, fact-checking, the progress critic or the extra goal audit. Existing sessions retain saved settings. Use /teamwork for a single coordinated task or /swarm-research auto to enable worker tools for the session. Use /gpu on to enable GPU-based limits when running local models.
 

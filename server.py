@@ -39,6 +39,7 @@ if str(_HERE) not in sys.path:
 
 from simple_robust_tools import ACCESS_MODES, PermissionQueue, command_env, redact_secrets  # noqa: E402
 from wrapper import AgentSession  # noqa: E402
+from internal_tools.markdown import browser_event  # noqa: E402
 
 PORT = int(os.getenv("MINIK_PORT", "8080"))
 SESSIONS_ROOT = _HERE / "SESSIONS"
@@ -99,6 +100,14 @@ class WebPolicy:
     def can_register(self, client: str, users: dict[str, Any]) -> bool:
         return not users and ipaddress.ip_address(client).is_loopback
 
+    @staticmethod
+    def _prepare_run(fresh: Path, resolved: Path, create: bool, supplied: bool) -> None:
+        # Only the server can allocate a new run. Reject symlinks and client-selected run paths.
+        if resolved != fresh or (create and supplied):
+            raise PolicyError("Invalid automatic workspace.")
+        if create:
+            fresh.mkdir(parents=True, exist_ok=False)
+
     def workspace(self, username: str, sid: str, value: str = "", *, create: bool = False) -> Path:
         """Only the session's own run directory or an explicitly approved project is usable."""
         if not _USER_RE.fullmatch(username) or not _SID_RE.fullmatch(sid):
@@ -111,11 +120,8 @@ class WebPolicy:
             if not requested.is_absolute():
                 raise PolicyError("Select an approved project or a fresh workspace.")
             path = requested.resolve()
-            if not value or requested == fresh:
-                if path != fresh or (create and value):
-                    raise PolicyError("Invalid automatic workspace.")
-                if create:
-                    path.mkdir(parents=True, exist_ok=False)
+            if requested == fresh:
+                self._prepare_run(fresh, path, create, bool(value))
             elif path not in self.projects or requested != path:
                 raise PolicyError("Workspace is outside the approved projects.")
             if not path.is_dir() or path.resolve(strict=True) != path:
@@ -330,7 +336,7 @@ def _read_events(sdir: Path, limit: int = 300) -> tuple[list[dict[str, Any]], in
     events = []
     for line in recent:
         try:
-            events.append(json.loads(line))
+            events.append(browser_event(json.loads(line)))
         except ValueError:
             continue
     return events, count
@@ -489,8 +495,6 @@ class MinikHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        qs = urllib.parse.parse_qs(parsed.query)
-
         if path in ("/", "/index.html"):
             raw = HTML_UI.encode("utf-8")
             self.send_response(200)
@@ -499,7 +503,6 @@ class MinikHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-
         if path == "/api/auth/status":
             try:
                 with _AUTH_LOCK:
@@ -511,65 +514,82 @@ class MinikHandler(BaseHTTPRequestHandler):
         user = self._current_user()
         if not user:
             return self._send_json({"error": "authentication required"}, 401)
-
         if path == "/api/me":
             return self._send_json(self._profile(user))
-
         if path == "/api/memory":
-            mp = _user_memory_path(user)
-            return self._send_json({"username": user, "memory": mp.read_text(encoding="utf-8") if mp.exists() else ""})
-
+            memory = _user_memory_path(user)
+            text = memory.read_text(encoding="utf-8") if memory.exists() else ""
+            return self._send_json({"username": user, "memory": text})
         if path == "/api/sessions":
             return self._send_json(_list_sessions(user))
+        match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})(?:/(stream|payload))?", path)
+        if not match:
+            return self._send_json({"error": "not found"}, 404)
+        return self._get_chat(user, *match.groups(), urllib.parse.parse_qs(parsed.query))
 
-        m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})(?:/(stream|payload))?$", path)
-        if m:
-            sid, sub = m.group(1), m.group(2)
-            sdir = _valid_user_sid(user, sid)
-            if not sdir or not sdir.exists():
-                return self._send_json({"error": "session not found"}, 404)
+    def _get_chat(self, user: str, sid: str, action: str | None, query: dict) -> None:
+        directory = _valid_user_sid(user, sid)
+        if not directory or not directory.exists():
+            return self._send_json({"error": "session not found"}, 404)
+        try:
+            state, workspace = _session_state(user, sid, directory)
+        except PolicyError as exc:
+            return self._send_json({"error": str(exc)}, 403)
+        if action == "payload":
+            return self._send_archive(sid, workspace / "PAYLOAD.zip")
+        if action == "stream":
+            # A reconnect resumes after the last event the browser actually received.
+            offset = self.headers.get("Last-Event-ID") or query.get("offset", ["0"])[0]
+            return self._stream_events(directory / "events.jsonl", _event_offset(offset))
 
+        with _CACHE_LOCK:
+            session = _SESSIONS.get(_cache_key(user, sid))
+            pending = session.runtime.control.permissions.pending() if session else None
+        response = {"state": state, "pending_permission": pending}
+        if query.get("meta_only") != ["1"]:
+            response["events"], response["total_events"] = _read_events(directory)
+        if query.get("diff") != ["0"]:
+            response["git_diff"] = _git_diff_safe(workspace)
+        return self._send_json(response)
+
+    def _send_archive(self, sid: str, path: Path) -> None:
+        if path.is_symlink():
+            return self._send_json({"error": "Invalid archive path."}, 403)
+        if not path.is_file():
+            return self._send_json({"error": "PAYLOAD.zip not generated yet (click Pack ZIP or run /pack)"}, 404)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            archive = os.fdopen(os.open(path, flags), "rb")
+        except OSError:
+            return self._send_json({"error": "Archive unavailable."}, 403)
+        with archive:
+            info = os.fstat(archive.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return self._send_json({"error": "Invalid archive."}, 403)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{sid}_PAYLOAD.zip"')
+            self.send_header("Content-Length", str(info.st_size))
+            self.end_headers()
+            shutil.copyfileobj(archive, self.wfile, length=65536)
+
+    def _send_events(self, log, sent: int, offset: int) -> int:
+        while True:
+            start = log.tell()
+            line = log.readline()
+            if not line.endswith(b"\n"):
+                # The writer may still be appending a JSON record. Retry from its start.
+                log.seek(start)
+                return sent
+            sent += 1
+            if sent <= offset:
+                continue
             try:
-                st, ws = _session_state(user, sid, sdir)
-            except PolicyError as exc:
-                return self._send_json({"error": str(exc)}, 403)
-            if sub == "payload":
-                zp = ws / "PAYLOAD.zip"
-                if zp.is_symlink():
-                    return self._send_json({"error": "Invalid archive path."}, 403)
-                if not zp.is_file():
-                    return self._send_json({"error": "PAYLOAD.zip not generated yet (click Pack ZIP or run /pack)"}, 404)
-                try:
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                    with os.fdopen(os.open(zp, flags), "rb") as archive:
-                        if not stat.S_ISREG(os.fstat(archive.fileno()).st_mode):
-                            raise OSError("Invalid archive.")
-                        raw_z = archive.read()
-                except OSError:
-                    return self._send_json({"error": "Archive unavailable."}, 403)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", f'attachment; filename="{sid}_PAYLOAD.zip"')
-                self.send_header("Content-Length", str(len(raw_z)))
-                self.end_headers()
-                self.wfile.write(raw_z)
-                return
-
-            if sub == "stream":
-                offset = _event_offset(self.headers.get("Last-Event-ID") or (qs.get("offset") or ["0"])[0])
-                return self._stream_events(sdir / "events.jsonl", offset)
-
-            with _CACHE_LOCK:
-                session = _SESSIONS.get(_cache_key(user, sid))
-                pending = session.runtime.control.permissions.pending() if session else None
-            resp = {"state": st, "pending_permission": pending}
-            if qs.get("meta_only") != ["1"]:
-                resp["events"], resp["total_events"] = _read_events(sdir)
-            if qs.get("diff") != ["0"]:
-                resp["git_diff"] = _git_diff_safe(ws)
-            return self._send_json(resp)
-
-        self._send_json({"error": "not found"}, 404)
+                event = browser_event(json.loads(line))
+            except ValueError:
+                continue
+            data = json.dumps(event, ensure_ascii=False).encode("utf-8")
+            self.wfile.write(f"id: {sent}\ndata: ".encode() + data + b"\n\n")
 
     def _stream_events(self, path: Path, offset: int) -> None:
         self.send_response(200)
@@ -586,15 +606,7 @@ class MinikHandler(BaseHTTPRequestHandler):
                 if log is None and path.exists():
                     log = path.open("rb")
                 if log is not None:
-                    while True:
-                        start = log.tell()
-                        line = log.readline()
-                        if not line.endswith(b"\n"):
-                            log.seek(start)
-                            break
-                        sent += 1
-                        if sent > offset:
-                            self.wfile.write(f"id: {sent}\ndata: ".encode() + line + b"\n")
+                    sent = self._send_events(log, sent, offset)
                     offset = min(offset, sent)
                 if tick % 30 == 0:
                     self.wfile.write(b": keep-alive\n\n")
@@ -609,94 +621,97 @@ class MinikHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         body = self._read_json()
-
         if path in ("/api/auth/register", "/api/auth/login"):
-            uname = str(body.get("username") or "").strip()
-            pw = str(body.get("password") or "")
-            if not _USER_RE.fullmatch(uname):
-                return self._send_json({"error": "Username must be 2-32 chars (letters, digits, _ or -)."}, 400)
-            if len(pw) < 4:
-                return self._send_json({"error": "Password must be at least 4 characters."}, 400)
-            with _AUTH_LOCK:
-                try:
-                    db = _load_users()
-                except PolicyError as exc:
-                    return self._send_json({"error": str(exc)}, 503)
-                if path.endswith("/register"):
-                    if not POLICY.can_register(self.client_address[0], db):
-                        return self._send_json({"error": "Registration is only available to the first local owner."}, 403)
-                    salt = secrets.token_hex(16)
-                    db[uname] = {"salt": salt, "hash": _hash_pw(pw, salt), "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-                    _save_users(db)
-                    _user_dir(uname)
-                else:
-                    rec = db.get(uname)
-                    if not rec or not hmac.compare_digest(_hash_pw(pw, rec["salt"]), rec["hash"]):
-                        return self._send_json({"error": "Invalid username or password."}, 401)
-            tok = _sign_token(uname)
-            return self._send_json(
-                self._profile(uname),
-                200,
-                {"Set-Cookie": f"minik_auth={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"},
-            )
-
+            return self._authenticate(body, register=path.endswith("/register"))
         if path == "/api/auth/logout":
             return self._send_json({"ok": True}, 200, {"Set-Cookie": "minik_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"})
 
         user = self._current_user()
         if not user:
             return self._send_json({"error": "authentication required"}, 401)
-
         if path == "/api/sessions":
             try:
-                session = _create_session(user, body)
+                return self._send_json(_create_session(user, body), 201)
             except PolicyError as exc:
                 return self._send_json({"error": str(exc)}, 403)
-            return self._send_json(session, 201)
 
-        m = re.match(r"^/api/sessions/(chat_[0-9a-f]{8})/(send|permission|stop)$", path)
-        if m:
-            sid, action = m.group(1), m.group(2)
-            sdir = _valid_user_sid(user, sid)
-            if not sdir or not sdir.exists():
-                return self._send_json({"error": "session not found"}, 404)
+        match = re.fullmatch(r"/api/sessions/(chat_[0-9a-f]{8})/(send|permission|stop)", path)
+        if not match:
+            return self._send_json({"error": "not found"}, 404)
+        sid, action = match.groups()
+        directory = _valid_user_sid(user, sid)
+        if not directory or not directory.exists():
+            return self._send_json({"error": "session not found"}, 404)
+        if action == "permission":
+            return self._answer_permission(user, sid, directory, body)
+        return self._send_turn(user, sid, action, body)
 
-            if action == "permission":
-                try:
-                    _session_state(user, sid, sdir)
-                except PolicyError as exc:
-                    return self._send_json({"error": str(exc)}, 403)
-                with _CACHE_LOCK:
-                    session = _SESSIONS.get(_cache_key(user, sid))
-                    accepted = session and session.runtime.control.permissions.respond(
-                        body.get("id"), body.get("allow") is True, str(body.get("sudo_password") or ""),
-                    )
-                if not accepted:
-                    return self._send_json({"error": "Permission request expired or changed."}, 409)
-                return self._send_json({"ok": True})
-
-            key = _cache_key(user, sid)
-            text = str(body.get("text") or "").strip()
-            if action == "stop" or text.lower() in ("/stop", "/cancel", "/abort"):
-                try:
-                    was_running = _stop_session(key)
-                except OSError as exc:
-                    return self._send_json({"error": str(exc)}, 500)
-                if was_running is None:
-                    return self._send_json({"error": "session is stopping"}, 409)
-                return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
-            if not text:
-                return self._send_json({"error": "empty text"}, 400)
+    def _authenticate(self, body: dict, *, register: bool) -> None:
+        uname = str(body.get("username") or "").strip()
+        pw = str(body.get("password") or "")
+        if not _USER_RE.fullmatch(uname):
+            return self._send_json({"error": "Username must be 2-32 chars (letters, digits, _ or -)."}, 400)
+        if len(pw) < 4:
+            return self._send_json({"error": "Password must be at least 4 characters."}, 400)
+        # Registration, including the first-owner check, is one locked operation.
+        with _AUTH_LOCK:
             try:
-                sess = _get_session(user, sid)
+                db = _load_users()
             except PolicyError as exc:
-                return self._send_json({"error": str(exc)}, 403)
-            result = _queue_turn(key, sess, text) if sess else None
-            if result is None:
-                return self._send_json({"error": "session unavailable"}, 409)
-            return self._send_json(result, 409 if result.get("busy") else 200)
+                return self._send_json({"error": str(exc)}, 503)
+            if register:
+                if not POLICY.can_register(self.client_address[0], db):
+                    return self._send_json({"error": "Registration is only available to the first local owner."}, 403)
+                salt = secrets.token_hex(16)
+                db[uname] = {"salt": salt, "hash": _hash_pw(pw, salt), "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                _save_users(db)
+                _user_dir(uname)
+            else:
+                rec = db.get(uname)
+                if not rec or not hmac.compare_digest(_hash_pw(pw, rec["salt"]), rec["hash"]):
+                    return self._send_json({"error": "Invalid username or password."}, 401)
+        tok = _sign_token(uname)
+        return self._send_json(
+            self._profile(uname),
+            200,
+            {"Set-Cookie": f"minik_auth={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"},
+        )
 
-        self._send_json({"error": "not found"}, 404)
+    def _answer_permission(self, user: str, sid: str, sdir: Path, body: dict) -> None:
+        try:
+            _session_state(user, sid, sdir)
+        except PolicyError as exc:
+            return self._send_json({"error": str(exc)}, 403)
+        with _CACHE_LOCK:
+            session = _SESSIONS.get(_cache_key(user, sid))
+            accepted = session and session.runtime.control.permissions.respond(
+                body.get("id"), body.get("allow") is True, str(body.get("sudo_password") or ""),
+            )
+        if not accepted:
+            return self._send_json({"error": "Permission request expired or changed."}, 409)
+        return self._send_json({"ok": True})
+
+    def _send_turn(self, user: str, sid: str, action: str, body: dict) -> None:
+        key = _cache_key(user, sid)
+        text = str(body.get("text") or "").strip()
+        if action == "stop" or text.lower() in ("/stop", "/cancel", "/abort"):
+            try:
+                was_running = _stop_session(key)
+            except OSError as exc:
+                return self._send_json({"error": str(exc)}, 500)
+            if was_running is None:
+                return self._send_json({"error": "session is stopping"}, 409)
+            return self._send_json({"ok": True, "stopped": True, "was_running": was_running})
+        if not text:
+            return self._send_json({"error": "empty text"}, 400)
+        try:
+            sess = _get_session(user, sid)
+        except PolicyError as exc:
+            return self._send_json({"error": str(exc)}, 403)
+        result = _queue_turn(key, sess, text) if sess else None
+        if result is None:
+            return self._send_json({"error": "session unavailable"}, 409)
+        return self._send_json(result, 409 if result.get("busy") else 200)
 
     def do_PUT(self) -> None:
         user = self._current_user()

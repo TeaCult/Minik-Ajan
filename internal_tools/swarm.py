@@ -9,7 +9,7 @@ import uuid
 from typing import Any, TYPE_CHECKING
 
 from simple_robust_tools import BudgetExceededError, RunCancelledError
-from .turn import _ToolCall
+from .turn import _ToolCall, _Turn
 
 
 if TYPE_CHECKING:
@@ -106,6 +106,7 @@ def spawn_subagent(
     )
     return f"[{role} | status={res['status']}]\n{res['summary']}"
 
+
 def run_teamwork(session: AgentSession, goal: str) -> dict[str, Any]:
     """Coordinated 3-member team workflow with explicit role permissions (Researcher -> Builder -> Reviewer)."""
     if not goal.strip():
@@ -153,6 +154,31 @@ def run_teamwork(session: AgentSession, goal: str) -> dict[str, Any]:
     finally:
         session.status = "idle"
         session._save_state()
+
+def _reader(call: _ToolCall) -> bool:
+    return (call.name == "invoke_subagent" and call.valid_object
+            and str(call.args.get("access", "read_only")).lower() == "read_only")
+
+
+def worker_result(session: AgentSession, turn: _Turn, calls: list[_ToolCall], index: int,
+                  results: dict[str, tuple[str, float]]) -> tuple[str, float]:
+    """Only adjacent readers can run ahead. A write or finish ends the parallel group."""
+    if not turn.ran_subagents:
+        session._upgrade_swarm_budget(turn)
+        turn.ran_subagents = True
+    call = calls[index]
+    if call.id in results:
+        return results.pop(call.id)
+    readers = []
+    for candidate in calls[index:]:
+        if not _reader(candidate):
+            break
+        readers.append(candidate)
+    if len(readers) > 1:
+        results.update(parallel_workers(session, readers))
+        return results.pop(call.id)
+    return run_worker(session, call.args)
+
 
 def run_worker(session: AgentSession, args: dict[str, Any], *, parallel: bool = False) -> tuple[str, float]:
     started = time.perf_counter()

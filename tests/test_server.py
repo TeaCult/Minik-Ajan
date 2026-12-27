@@ -167,6 +167,51 @@ class ServerPolicyTests(unittest.TestCase):
             finally:
                 control.stop.set()
 
+    def test_markdown_is_rendered_only_for_model_output(self):
+        self.register()
+        state = self.create()
+        path = f"/api/sessions/{state['id']}"
+        session = server._SESSIONS[f"owner:{state['id']}"]
+        text = (
+            "# Result\n\n**bold** and *italic*\n\n- item\n\n"
+            "| Name | Value |\n| --- | --- |\n| a | 3 |\n\n"
+            "```python\nprint('hello')\n```\n\n"
+            "[source](https://example.org) [bad](javascript:alert(1))\n\n"
+            "<script>alert(1)</script> ![photo](https://example.org/image.png)"
+        )
+        session.emit("user", text)
+        session.emit("assistant", text)
+        log = session.session_dir / "events.jsonl"
+        self.assertNotIn("markdown", json.loads(log.read_text().splitlines()[-1]))
+        user, reply = self.request("GET", path)[1]["events"]
+        self.assertNotIn("markdown", user)
+        self.assertEqual(reply["text"], text)
+        tags = {node.get("tag") for node in reply["markdown"]}
+        self.assertTrue({"h1", "strong", "em", "li", "table", "td", "pre", "a"} <= tags)
+        self.assertFalse({"script", "img"} & tags)
+        self.assertEqual([node["href"] for node in reply["markdown"] if "href" in node], ["https://example.org"])
+        self.assertIn({"tag": "pre", "text": "print('hello')\n", "language": "python"}, reply["markdown"])
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.http.server_port, timeout=3)
+        try:
+            conn.request("GET", path + "/stream?offset=1", headers={"Cookie": self.cookie})
+            result = conn.getresponse()
+            self.assertEqual(result.readline(), b"id: 2\n")
+            self.assertEqual(json.loads(result.readline().removeprefix(b"data: ")), reply)
+            self.assertEqual(result.readline(), b"\n")  # EventSource dispatches on the blank line.
+        finally:
+            conn.close()
+            self.request("DELETE", path)
+
+    def test_full_team_markdown_preserves_preview(self):
+        from internal_tools.markdown import browser_event
+
+        event = {"type": "team", "text": "Preview", "meta": {"full_text": "Preview\n\n**Details**"}}
+        result = browser_event(event)
+        self.assertNotIn("full_markdown", event)
+        self.assertIn({"tag": "strong"}, result["full_markdown"])
+        self.assertNotIn({"tag": "strong"}, result["markdown"])
+
     def test_sse_snapshot_and_resume(self):
         self.register()
         state = self.create()

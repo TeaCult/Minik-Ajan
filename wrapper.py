@@ -48,7 +48,7 @@ from internal_tools.llm import call_llm, call_ollama_fast_chat, is_local_endpoin
 from internal_tools.turn import (  # noqa: E402
     _Turn, _ToolCall, _messages_char_len, _extract_fallback_tool_calls, parse_tool_calls,
     _parse_tool_args as _parse_tool_args,  # Harbor adapter compatibility
-    compact_messages, verify_before_finish, is_tool_failure, _synthesize_intent_line, _ensure_reply_intent_header,
+    compact_messages, verify_before_finish, _synthesize_intent_line, _ensure_reply_intent_header,
 )
 
 
@@ -370,43 +370,49 @@ class AgentSession:
     def _saved_flags(cls):
         return [attr for attr, _ in cls._SWITCHES.values() if attr != "swarm_mode"] + ["budget_enabled"]
 
+    def _restore_limits(self, state: dict) -> None:
+        for name, (low, high) in self._LIMITS.items():
+            if state.get(name):
+                setattr(self, name, max(low, min(high, int(state[name]))))
+        if "budget_override_s" in state:
+            override = state["budget_override_s"]
+            self.budget_override_s = None if override is None else int(override)
+
+    def _restore_settings(self, state: dict) -> None:
+        self.title = state.get("title", self.title)
+        for name, options in self._RUNTIME_SETTINGS.items():
+            if state.get(name) in options:
+                setattr(self.runtime, name, state[name])
+        self._restore_limits(state)
+        # Earlier sessions saved the progress critic under its original name.
+        state.setdefault("meta_cog_enabled", state.get("critic_enabled"))
+        for name in self._saved_flags():
+            if isinstance(state.get(name), bool):
+                setattr(self, name, state[name])
+        if state.get("language") in ("tr", "en"):
+            self.language = state["language"]
+        if state.get("swarm_mode") in ("on", "off", "auto"):
+            self.swarm_mode = state["swarm_mode"]
+        if isinstance(state.get("usage_totals"), dict):
+            self.usage_totals.update(state["usage_totals"])
+        for skill in state.get("pinned_skills") or []:
+            self.runtime.skills.load(skill)
+
     def _load_if_exists(self) -> None:
-        sp = self._state_path()
-        if sp and sp.exists():
+        # A damaged history file should not prevent recovery of the session settings.
+        for path, expected in ((self._state_path(), dict), (self._messages_path(), list)):
+            if not path or not path.exists():
+                continue
             try:
-                st = json.loads(sp.read_text(encoding="utf-8"))
-                self.title = st.get("title", self.title)
-                for key, choices in self._RUNTIME_SETTINGS.items():
-                    if st.get(key) in choices:
-                        setattr(self.runtime, key, st[key])
-                if st.get("language") in ("tr", "en"):
-                    self.language = st["language"]
-                for key, (low, high) in self._LIMITS.items():
-                    if st.get(key):
-                        setattr(self, key, max(low, min(high, int(st[key]))))
-                if "critic_enabled" in st:
-                    st.setdefault("meta_cog_enabled", st["critic_enabled"])
-                for attr in self._saved_flags():
-                    if isinstance(st.get(attr), bool):
-                        setattr(self, attr, st[attr])
-                if "budget_override_s" in st:
-                    self.budget_override_s = int(st["budget_override_s"]) if st["budget_override_s"] is not None else None
-                if st.get("swarm_mode") in ("on", "off", "auto"):
-                    self.swarm_mode = st["swarm_mode"]
-                if isinstance(st.get("usage_totals"), dict):
-                    self.usage_totals.update(st["usage_totals"])
-                for sk in st.get("pinned_skills") or []:
-                    self.runtime.skills.load(sk)
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, expected):
+                    raise ValueError(f"Expected {expected.__name__}")
+                if expected is dict:
+                    self._restore_settings(data)
+                else:
+                    self.messages = self._restore_messages(data)
             except (OSError, ValueError, TypeError) as exc:
-                print(f"Unable to restore {sp}: {exc}", file=sys.stderr)
-        mp = self._messages_path()
-        if mp and mp.exists():
-            try:
-                loaded = json.loads(mp.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    self.messages = self._restore_messages(loaded)
-            except (OSError, ValueError, TypeError) as exc:
-                print(f"Unable to restore {mp}: {exc}", file=sys.stderr)
+                print(f"Unable to restore {path}: {exc}", file=sys.stderr)
 
     def _save_state(self) -> None:
         if not self.session_dir:
@@ -609,148 +615,120 @@ class AgentSession:
             self.emit("system", f"Double-check OK: {note}")
         return None
 
+    def _finish(self, turn: _Turn, args: dict, draft: str) -> tuple[str, tuple[str, str] | None]:
+        """A rejected finish leaves the model free to repair its work in this batch."""
+        status = str(args.get("status", "completed")).lower()
+        summary = str(args.get("summary", "")).strip() or draft or "Completed."
+        if status not in ("completed", "failed", "blocked"):
+            return "ERROR: Invalid finish status.", None
+        if status == "completed" and self.runtime.agent_mode == "edit":
+            rejection = self._verify_completion(turn, summary, explicit=True)
+            if rejection:
+                self.usage_totals["failed_tool_calls"] += 1
+                return rejection, None
+        return f"Accepted ({status}).", (status, summary)
+
+    def _dispatch_call(self, turn: _Turn, call: _ToolCall, signature: str) -> tuple[str, float, bool]:
+        """Run ordinary tools only after URL provenance and repeat checks."""
+        if turn.known_urls is not None:
+            from internal_tools.review import check_tool_grounding
+
+            blocked = check_tool_grounding(call.name, call.args, turn.known_urls)
+            if blocked:
+                return blocked, 0.0, True
+        if self.turn_control_enabled:
+            blocked = turn.loop_guard.pre_check(call.name, signature)
+            if blocked:
+                return blocked, 0.0, True
+        if call.malformed or call.name == "finish":
+            return f"ERROR: Malformed arguments for '{call.name}'.", 0.0, False
+        output, elapsed = self.runtime.dispatch(call.name, call.args)
+        return output, elapsed, False
+
+    def _report_tool(self, turn: _Turn, step: int, call: _ToolCall, output: str, elapsed: float, failed: bool) -> str:
+        """Keep a bounded model result and a separate preview for the browser."""
+        if turn.known_urls is not None:
+            from internal_tools.review import _extract_urls
+
+            turn.known_urls.update(_extract_urls(output))
+        self.usage_totals["tool_calls"] += 1
+        self.usage_totals["failed_tool_calls"] += int(failed)
+        turn.tool_trace.append({
+            "step": step, "tool": call.name, "elapsed_ms": round(elapsed, 1),
+            "error": failed, "out_chars": len(output),
+        })
+        if self.meta_cog_enabled:
+            preview = output.replace("\n", " ")[:220]
+            turn.recent_digest.append(f"s{step} {call.name}({'ERR' if failed else 'OK'}): {preview}")
+
+        args = json.dumps(call.args, ensure_ascii=False, default=str)
+        summary = f"{call.name}({args[:110]}) -> {len(output)}c in {elapsed:.0f}ms"
+        self.emit("tool", summary + (" [ERR]" if failed else ""), {
+            "tool": call.name, "elapsed_ms": round(elapsed, 1), "error": failed,
+            "preview": output[:600], "full_output": output[:turn.max_tool_chars],
+            "full_args": args[:2000], "trimmed": len(output) > 600 or len(args) > 110,
+            "total_chars": len(output),
+        })
+        if len(output) <= turn.max_tool_chars:
+            return output
+        return output[:turn.max_tool_chars] + f"\n... [TRUNCATED {len(output) - turn.max_tool_chars} chars]"
+
     def _execute_tool_batch(self, turn: _Turn, step: int, assistant: dict) -> tuple[str, str] | None:
-        """Keep the assistant request and its ordered tool results together, even on interruption."""
+        """Run calls in order and close every tool ID before accepting user steering."""
         calls = parse_tool_calls(assistant["tool_calls"])
-        pending = {call.id: call for call in calls}
-
-        def record(call: _ToolCall, output: str) -> None:
-            self.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": output})
-            del pending[call.id]
-
-        def read_only_worker(call: _ToolCall) -> bool:
-            return (turn.can_spawn and call.name == "invoke_subagent" and isinstance(call.args, dict)
-                    and "_raw_parse_error" not in call.args
-                    and str(call.args.get("access", "read_only")).lower() == "read_only")
-
-        step_sigs: list[str] = []
-        step_names: list[str] = []
-        step_all_failed = True
-        parallel_results: dict[str, tuple[str, float]] = {}
-        completion = None
-        unprocessed = "Skipped after finish."
         self.messages.append(assistant)
+        signatures, names = [], []
+        parallel_results = {}
+        completion = None
+        remaining = "Skipped after finish."
+        recorded = 0
         try:
             for index, call in enumerate(calls):
                 self.runtime.control.check()
-                call_id, name, args = call
-                malformed = isinstance(args, dict) and "_raw_parse_error" in args
-                if name == "finish" and isinstance(args, dict) and not malformed:
-                    status = str(args.get("status", "completed")).lower()
-                    summary = str(args.get("summary", "")).strip() or assistant["content"] or "Completed."
-                    if status not in ("completed", "failed", "blocked"):
-                        record(call, "ERROR: Invalid finish status.")
-                        continue
-                    if status == "completed" and self.runtime.agent_mode == "edit":
-                        rejection = self._verify_completion(turn, summary, explicit=True)
-                        if rejection:
-                            record(call, rejection)
-                            self.usage_totals["failed_tool_calls"] += 1
-                            continue
-                    record(call, f"Accepted ({status}).")
-                    completion = (status, summary)
-                    break
-
-                sig = turn.loop_guard.make_sig(name, args)
-                was_loop_blocked = False
-                if name == "invoke_subagent" and turn.can_spawn and isinstance(args, dict) and not malformed:
-                    from internal_tools import swarm
-
-                    if not turn.ran_subagents:
-                        self._upgrade_swarm_budget(turn)
-                        turn.ran_subagents = True
-                    if call_id not in parallel_results and read_only_worker(call):
-                        # Only independent, consecutive readers can run ahead of the current call.
-                        group = []
-                        for candidate in calls[index:]:
-                            if not read_only_worker(candidate):
-                                break
-                            group.append(candidate)
-                        if len(group) > 1:
-                            parallel_results = swarm.parallel_workers(self, group)
-                    if call_id in parallel_results:
-                        out_str, elapsed_ms = parallel_results[call_id]
-                    else:
-                        out_str, elapsed_ms = swarm.run_worker(self, args)
+                if call.name == "finish" and call.valid_object:
+                    output, completion = self._finish(turn, call.args, assistant["content"])
                 else:
-                    grounding = None
-                    if turn.known_urls is not None:
-                        from internal_tools.review import check_tool_grounding
+                    signature = turn.loop_guard.make_sig(call.name, call.args)
+                    if turn.can_spawn and call.name == "invoke_subagent" and call.valid_object:
+                        from internal_tools.swarm import worker_result
 
-                        grounding = check_tool_grounding(name, args, turn.known_urls)
-                    blocked = grounding or (turn.loop_guard.pre_check(name, sig) if self.turn_control_enabled else None)
-                    was_loop_blocked = bool(blocked)
-                    if blocked:
-                        out_str, elapsed_ms = blocked, 0.0
-                    elif malformed or name == "finish":
-                        out_str, elapsed_ms = f"ERROR: Malformed arguments for '{name}'.", 0.0
+                        output, elapsed = worker_result(self, turn, calls, index, parallel_results)
+                        blocked = False
                     else:
-                        out_str, elapsed_ms = self.runtime.dispatch(name, args)
-
-                if turn.known_urls is not None:
-                    from internal_tools.review import _extract_urls
-
-                    turn.known_urls.update(_extract_urls(out_str))
-                is_err = was_loop_blocked or is_tool_failure(out_str)
-                is_transient = is_err and ("timed out" in out_str.lower() or "timeout" in out_str.lower())
-                turn.loop_guard.record(name, sig, failed=is_err, blocked=was_loop_blocked, transient=is_transient)
-                step_sigs.append(sig)
-                step_names.append(name)
-                if not is_err:
-                    step_all_failed = False
-                self.usage_totals["tool_calls"] += 1
-                if is_err:
-                    self.usage_totals["failed_tool_calls"] += 1
-                turn.tool_trace.append({
-                    "step": step, "tool": name, "elapsed_ms": round(elapsed_ms, 1),
-                    "error": is_err, "out_chars": len(out_str),
-                })
-                if self.meta_cog_enabled:
-                    turn.recent_digest.append(
-                        f"s{step} {name}({'ERR' if is_err else 'OK'}): {out_str.replace(chr(10), ' ')[:220]}"
-                    )
-                raw_args_str = json.dumps(args, ensure_ascii=False, default=str)
-                self.emit(
-                    "tool",
-                    f"{name}({raw_args_str[:110]}) -> {len(out_str)}c in {elapsed_ms:.0f}ms" + (" [ERR]" if is_err else ""),
-                    {
-                        "tool": name,
-                        "elapsed_ms": round(elapsed_ms, 1),
-                        "error": is_err,
-                        "preview": out_str[:600],
-                        "full_output": out_str[:turn.max_tool_chars],
-                        "full_args": raw_args_str[:2000],
-                        "trimmed": len(out_str) > 600 or len(raw_args_str) > 110,
-                        "total_chars": len(out_str),
-                    },
-                )
-                if len(out_str) > turn.max_tool_chars:
-                    out_str = out_str[:turn.max_tool_chars] + f"\n... [TRUNCATED {len(out_str) - turn.max_tool_chars} chars]"
-                record(call, out_str)
+                        output, elapsed, blocked = self._dispatch_call(turn, call, signature)
+                    failed = turn.loop_guard.record_result(call.name, signature, output, blocked)
+                    signatures.append(signature)
+                    names.append(call.name)
+                    output = self._report_tool(turn, step, call, output, elapsed, failed)
+                self.messages.append(call.result(output))
+                recorded += 1
+                if completion:
+                    break
         except RunCancelledError:
-            unprocessed = "stopped"
+            remaining = "stopped"
             raise
         except BudgetExceededError:
-            unprocessed = "budget_reached"
+            remaining = "budget_reached"
             raise
         except Exception:
-            unprocessed = "ERROR: Tool batch interrupted."
+            remaining = "ERROR: Tool batch interrupted."
             raise
         finally:
-            # One result per request, before any steering, synthesis or persistence.
-            for call in list(pending.values()):
-                record(call, unprocessed)
+            # Providers require exactly one reply for every ID, even after stop or early finish.
+            self.messages.extend(call.result(remaining) for call in calls[recorded:])
             self._save_state()
 
         if self._drain_inbox():
             return None
-        if completion:
+        if completion or not self.turn_control_enabled:
             return completion
-        if step_sigs and self.turn_control_enabled:
-            reason = turn.loop_guard.check_step_abort(step_sigs, step_all_failed, step_names)
-            if reason:
-                summary = f"Hard loop guard halted execution at step {step}: {reason} Adjust your prompt or inspect tool outputs before continuing."
-                return "loop_stopped", summary
+        return self._check_loop(turn, step, signatures, names)
+
+    @staticmethod
+    def _check_loop(turn: _Turn, step: int, signatures: list, names: list[str]) -> tuple[str, str] | None:
+        reason = turn.loop_guard.check_step_abort(signatures, names)
+        if reason:
+            return "loop_stopped", f"Hard loop guard halted execution at step {step}: {reason} Adjust your prompt or inspect tool outputs before continuing."
         return None
 
     def _remaining_s(self) -> float | None:
@@ -770,25 +748,26 @@ class AgentSession:
             if cost is not None:
                 self.usage_totals["estimated_cost_usd"] = round(self.usage_totals["estimated_cost_usd"] + float(cost), 6)
 
-    def _force_budget_synthesis(self, user_text: str, reason: str, reasoning_draft: str = "") -> str:
-        """Flatten gathered evidence into plain text and synthesize immediately with think=False on local Ollama."""
-        self.emit("system", f"Fast synthesis triggered ({reason}); compiling verified findings now.", {"status": "budget_reached"})
-        # Flatten messages (no OpenAI tool_calls dicts) so Ollama native /api/chat (think=False) always accepts it cleanly.
-        evidence_chunks: list[str] = []
-        for m in self.messages[-16:]:
-            r = m.get("role", "")
-            c = str(m.get("content") or "").strip()
-            if not c or r == "system":
+    def _synthesis_evidence(self, reasoning_draft: str) -> str:
+        """Flatten tool responses into text for the tool-free final call."""
+        chunks = []
+        for message in self.messages[-16:]:
+            role = message.get("role")
+            text = str(message.get("content") or "").strip()
+            if not text:
                 continue
-            if r == "tool":
-                evidence_chunks.append(f"[TOOL {m.get('name', 'tool')}]: {c[:1600]}")
-            elif r == "user":
-                evidence_chunks.append(f"[USER]: {c[:600]}")
-            elif r == "assistant":
-                evidence_chunks.append(f"[ASSISTANT]: {c[:600]}")
+            if role == "tool":
+                chunks.append(f"[TOOL {message.get('name', 'tool')}]: {text[:1600]}")
+            elif role in ("user", "assistant"):
+                chunks.append(f"[{role.upper()}]: {text[:600]}")
         if reasoning_draft:
-            evidence_chunks.append(f"[PARTIAL REASONING DRAFT]: {reasoning_draft[:900]}")
-        transcript = "\n\n".join(evidence_chunks)[-4800:]
+            chunks.append(f"[PARTIAL REASONING DRAFT]: {reasoning_draft[:900]}")
+        return "\n\n".join(chunks)[-4800:]
+
+    def _force_budget_synthesis(self, user_text: str, reason: str, reasoning_draft: str = "") -> str:
+        """Use the reserved time for a final answer, falling back to collected evidence."""
+        self.emit("system", f"Fast synthesis triggered ({reason}); compiling verified findings now.", {"status": "budget_reached"})
+        transcript = self._synthesis_evidence(reasoning_draft)
         synth_msgs = [
             {
                 "role": "system",
@@ -806,46 +785,39 @@ class AgentSession:
         partial_summary = "Time budget exhausted. " + (transcript[-1200:] or "No results gathered.")
         if self._stop_event.is_set():
             raise RunCancelledError("Stopped by user.")
-        if self._turn_deadline is not None and self._remaining_s() <= 0:
-            return partial_summary
-        fast = call_ollama_fast_chat(
-            synth_msgs, self.cfg, max_tokens=512, timeout=min(28, self._remaining_s()) if self._turn_deadline else 28, cancel_event=self._stop_event,
-            deadline_ts=self._turn_deadline,
-        )
-        if fast is not None:
-            txt, u_fast, _ = fast
-            self._record_usage(u_fast)
-            if txt:
-                return txt
-        if self._turn_deadline is not None and self._remaining_s() <= 0:
-            return partial_summary
         try:
-            r_fin, _ = call_llm(
-                synth_msgs,
-                [],
-                self.cfg,
-                max_tokens=2048,
-                timeout=min(18, self._remaining_s()) if self._turn_deadline else 18,
-                temperature=0.1,
-                cancel_event=self._stop_event,
-                deadline_ts=self._turn_deadline,
-                max_attempts=1,
+            fast = call_ollama_fast_chat(
+                synth_msgs, self.cfg, max_tokens=512, timeout=self._synthesis_timeout(28),
+                cancel_event=self._stop_event, deadline_ts=self._turn_deadline,
             )
-            self._record_usage(r_fin.get("usage") or {})
-            m_fin = (r_fin.get("choices") or [{}])[0].get("message") or {}
-            txt = (m_fin.get("content") or "").strip()
-            if txt:
-                return txt
-            rc_fin = (m_fin.get("reasoning_content") or m_fin.get("reasoning") or "").strip()
-            if rc_fin:
-                return rc_fin[-1200:]
+            if fast:
+                text, usage, _ = fast
+                self._record_usage(usage)
+                if text:
+                    return text
+            response, _ = call_llm(
+                synth_msgs, [], self.cfg, max_tokens=2048, temperature=0.1, max_attempts=1,
+                timeout=self._synthesis_timeout(18), cancel_event=self._stop_event, deadline_ts=self._turn_deadline,
+            )
+            self._record_usage(response.get("usage") or {})
+            message = (response.get("choices") or [{}])[0].get("message") or {}
+            text = (message.get("content") or "").strip()
+            reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            return text or reasoning.strip()[-1200:] or partial_summary
         except RunCancelledError:
             raise
         except BudgetExceededError:
             return partial_summary
         except Exception as exc:
             return f"Synthesis fallback failed ({exc})."
-        return partial_summary
+
+    def _synthesis_timeout(self, limit: float) -> float:
+        remaining = self._remaining_s()
+        if remaining is None:
+            return limit
+        if remaining <= 0:
+            raise BudgetExceededError("No time left for synthesis.")
+        return min(limit, remaining)
 
     def _set_deadline(self, turn: _Turn) -> None:
         deadline = turn.started + turn.budget if turn.budget is not None else None
@@ -874,14 +846,8 @@ class AgentSession:
         self._set_deadline(turn)
         self.emit("system", f"Swarm sub-agents detected -> upgraded time budget to {self.swarm_budget_s}s.")
 
-    def _prepare_step(self, turn: _Turn, step: int, workmem_chars: int | None) -> int:
-        self.runtime.control.check()
-        self._drain_inbox()
-        if len(self.runtime.skills.pinned) != turn.pinned_count:
-            turn.pinned_count = len(self.runtime.skills.pinned)
-            self._refresh_system_message()
-
-        # Independent /budget wall-clock ceiling + /urgency 3-gate compression controller
+    def _step_token_limit(self, turn: _Turn) -> int:
+        """Apply each urgency reminder once while keeping its token cap on later steps."""
         is_local = is_local_endpoint(self.cfg.get("url", ""))
         step_max_tokens = 4096 if is_local else 16384
         rem = self._remaining_s()
@@ -899,6 +865,16 @@ class AgentSession:
             if turn.urgency_stage or rem is None:
                 step_max_tokens = min(step_max_tokens, 2048 if turn.urgency_stage == 2 else 2560)
 
+        return step_max_tokens
+
+    def _prepare_step(self, turn: _Turn, step: int, workmem_chars: int | None) -> int:
+        self.runtime.control.check()
+        self._drain_inbox()
+        if len(self.runtime.skills.pinned) != turn.pinned_count:
+            turn.pinned_count = len(self.runtime.skills.pinned)
+            self._refresh_system_message()
+
+        step_max_tokens = self._step_token_limit(turn)
         base_ctx_chars = workmem_chars if workmem_chars is not None else self.context_limit_tokens * 4
         eff_limit_chars, gov_note = base_ctx_chars, None
         if self.gpu_monitoring:

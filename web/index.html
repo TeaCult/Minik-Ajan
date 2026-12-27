@@ -71,6 +71,24 @@ header.slim { padding:6px 16px; border-bottom:1px solid var(--bd); background:va
 .msg.user { align-self:flex-end; background:var(--acc); color:#fff; }
 .msg.user.steering { border:1px dashed rgba(255,255,255,.7); }
 .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--bd); }
+.markdown { white-space:normal; line-height:1.6; overflow-wrap:anywhere; }
+.markdown > :first-child { margin-top:0; }
+.markdown > :last-child { margin-bottom:0; }
+.markdown :is(h1,h2,h3,h4,h5,h6) { font-size:1.1em; margin:1em 0 .4em; line-height:1.35; }
+.markdown h1 { font-size:1.45em; }
+.markdown h2 { font-size:1.25em; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote { margin:.6em 0; }
+.markdown ul, .markdown ol { padding-left:1.5em; }
+.markdown blockquote { border-left:3px solid var(--bd); padding-left:1em; color:var(--mut); }
+.markdown a { color:var(--acc); }
+.markdown code { font: .92em/1.5 ui-monospace,monospace; background:var(--card); border-radius:4px; padding:2px 4px; }
+.markdown pre { padding:12px; overflow:auto; background:var(--card); border-radius:8px; margin:0; }
+.markdown pre code { padding:0; white-space:pre; word-break:normal; }
+.markdown .code-header { display:flex; align-items:center; justify-content:space-between; gap:12px; color:var(--mut); font-size:12px; margin:.6em 0 .3em; }
+.markdown table { display:block; overflow-x:auto; border-collapse:collapse; margin:.75em 0; }
+.markdown td, .markdown th { padding:6px 10px; text-align:left; border:1px solid var(--bd); }
+.markdown th { background:var(--card); }
+.markdown hr { border:0; border-top:1px solid var(--bd); }
 .msg.slash, .msg.system { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--acc); font-size:12.5px; }
 .msg.team { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid var(--ok); font-size:12.5px; }
 .msg.critic { align-self:stretch; max-width:100%; background:var(--card); border-left:3px solid #a855f7; font-size:12px; }
@@ -335,6 +353,59 @@ function rerenderFeed() {
   feedEvents.forEach(e => renderEvent(e, false));
 }
 
+const markdownTags = new Set('p h1 h2 h3 h4 h5 h6 blockquote ol ul li strong em s code a br hr table thead tbody tr th td'.split(' '));
+
+function codeBlock(node) {
+  const group = mk('div', 'code-block');
+  const header = mk('div', 'code-header');
+  const copy = mk('button', 'btn', 'Copy');
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(node.text);
+      copy.textContent = 'Copied';
+    } catch {
+      copy.textContent = 'Select code to copy';
+    }
+    setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
+  };
+  header.append(mk('span', '', node.language || 'Code'), copy);
+  const pre = mk('pre');
+  pre.append(mk('code', '', node.text));
+  group.append(header, pre);
+  return group;
+}
+
+function markdownMessage(event) {
+  const box = mk('div', 'msg ' + event.type, event.text || '');
+  if (!Array.isArray(event.markdown)) return box;
+
+  // The model supplies text only. Never interpret its output as HTML or attributes.
+  box.textContent = '';
+  box.classList.add('markdown');
+  const stack = [box];
+  for (const node of event.markdown) {
+    const parent = stack.at(-1);
+    if (node.close) {
+      if (stack.length > 1) stack.pop();
+    } else if (node.tag === 'pre') {
+      parent.append(codeBlock(node));
+    } else if (markdownTags.has(node.tag)) {
+      const el = mk(node.tag, '', node.text);
+      if (node.tag === 'a' && /^https?:\/\//i.test(node.href)) {
+        el.href = node.href;
+        el.target = '_blank';
+        el.rel = 'noopener noreferrer';
+      }
+      if (node.tag === 'ol') el.start = Number(node.start);
+      parent.append(el);
+      if (node.text === undefined && !['br', 'hr'].includes(node.tag)) stack.push(el);
+    } else {
+      parent.append(document.createTextNode(node.text || ''));
+    }
+  }
+  return box;
+}
+
 function renderEvent(ev, record = true) {
   if (record) feedEvents.push(ev);
   const feed = $('feed');
@@ -371,10 +442,14 @@ function renderEvent(ev, record = true) {
     const errTxt = curTurnTools._err ? ` · ${curTurnTools._err} err` : '';
     curTurnTools._sum.textContent = `Tools used in this turn (${curTurnTools._count} call${curTurnTools._count === 1 ? '' : 's'}${errTxt} · ${(curTurnTools._ms / 1000).toFixed(2)}s)`;
     feed.append(curTurnTools);
+  } else if (ev.type === 'assistant') {
+    feed.append(markdownMessage(ev));
   } else if (ev.type === 'team') {
     const isTrimmed = Boolean(ev.meta && ev.meta.trimmed);
     const bodyTxt = (showFullOutput && ev.meta?.full_text) ? ev.meta.full_text : (ev.text || '');
-    const box = mk('div', 'msg team', bodyTxt);
+    const box = markdownMessage(bodyTxt === ev.text ? ev : {
+      type: 'team', text: bodyTxt, markdown: ev.full_markdown
+    });
     if (!showFullOutput && isTrimmed) {
       box.append(mk('div', 'trim-warn', `<ui-show-trimmed: showing 320 of ${(ev.meta?.total_chars || bodyTxt.length).toLocaleString()} chars — switch to "Output: Full" to inspect full brief>`));
     }
